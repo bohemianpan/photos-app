@@ -121,6 +121,10 @@ final class PhotoGridViewController: UIViewController {
     private var previewLayout: PhotoGridLayout { previewGrid.collectionViewLayout as! PhotoGridLayout }
     private var previewItemsVersion = -1
     private var isSettling = false
+    /// What the running settle does when its animation ends; a new gesture runs it at once.
+    private var pendingSettle: (() -> Void)?
+    /// Tells a cut-short settle's late animation completion from the current settle's.
+    private var settleCount = 0
     private var fadingSnapshot: UIView?
     private var isZooming: Bool { pinch != nil || isSettling }
     /// Items that arrived during a pinch; applied when it ends (reloading mid-zoom would jump).
@@ -471,6 +475,7 @@ final class PhotoGridViewController: UIViewController {
 
     /// View Options › Zoom In / Zoom Out: one level, centred on the middle of the screen.
     func stepZoom(in zoomIn: Bool, around itemIndex: Int? = nil) {
+        finishSettlingNow()
         guard !items.isEmpty, !isZooming, let level = GridLevels.columns.firstIndex(of: columns) else { return }
         let next = zoomIn ? level - 1 : level + 1
         guard GridLevels.columns.indices.contains(next) else {
@@ -519,7 +524,8 @@ final class PhotoGridViewController: UIViewController {
     }
 
     private func beginPinch(_ gesture: UIPinchGestureRecognizer) {
-        guard !items.isEmpty, !isSettling else { return }
+        guard !items.isEmpty else { return }
+        finishSettlingNow()
         // Hold the grid still: stop any deceleration and keep the two-finger pan from scrolling it.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         collectionView.panGestureRecognizer.isEnabled = false
@@ -571,10 +577,16 @@ final class PhotoGridViewController: UIViewController {
         let target = ZoomMath.nearestLevel(effectiveSide: projected, width: width)
         let targetSide = GridLevels.side(columns: target, width: width)
 
-        isSettling = true
         let settle = { (animations: @escaping () -> Void, completion: @escaping () -> Void) in
+            self.isSettling = true
+            self.pendingSettle = completion
+            self.settleCount += 1
+            let settleID = self.settleCount
             UIView.animate(springDuration: 0.5, bounce: 0, initialSpringVelocity: 0, delay: 0,
-                           options: [.allowUserInteraction, .beginFromCurrentState], animations: animations) { _ in completion() }
+                           options: [.allowUserInteraction, .beginFromCurrentState], animations: animations) { [weak self] _ in
+                guard let self, self.settleCount == settleID else { return }
+                self.runPendingSettle()
+            }
         }
 
         if target == preview?.columns {
@@ -622,6 +634,21 @@ final class PhotoGridViewController: UIViewController {
                 self.finishSettling()
             })
         }
+    }
+
+    private func runPendingSettle() {
+        guard let completion = pendingSettle else { return }
+        pendingSettle = nil
+        completion()
+    }
+
+    /// Jumps a running settle to its end, so a gesture that starts meanwhile is answered at once.
+    private func finishSettlingNow() {
+        guard isSettling else { return }
+        collectionView.layer.removeAllAnimations()
+        previewGrid.layer.removeAllAnimations()
+        fadingSnapshot?.layer.removeAllAnimations()
+        runPendingSettle()
     }
 
     private func finishSettling() {
@@ -694,13 +721,15 @@ final class PhotoGridViewController: UIViewController {
                 previewItemsVersion = version
             }
             previewGrid.layer.removeAllAnimations()
-            // A screen above and below, so it still covers the screen when drawn smaller.
-            previewGrid.bounds.size = CGSize(width: collectionView.bounds.width, height: height * 3)
+            // Tall enough to cover the screen at its smallest (where the zoom has only just left
+            // the shown level), so only as many rows as that are laid out.
+            let tallest = height * min(metrics.side / gridLayout.itemSide, 3)
+            previewGrid.bounds.size = CGSize(width: collectionView.bounds.width, height: tallest)
             previewGrid.center = collectionView.center
             UIView.performWithoutAnimation {
                 previewLayout.setColumns(next)
                 previewGrid.reloadData()
-                previewGrid.contentOffset = CGPoint(x: 0, y: offsetY - height)
+                previewGrid.contentOffset = CGPoint(x: 0, y: offsetY - (tallest - height) / 2)
                 previewGrid.layoutIfNeeded()
             }
             previewGrid.isHidden = false
@@ -709,7 +738,7 @@ final class PhotoGridViewController: UIViewController {
             if offsetY != current.offsetY {
                 current.offsetY = offsetY
                 preview = current
-                previewGrid.contentOffset = CGPoint(x: 0, y: offsetY - height)
+                previewGrid.contentOffset = CGPoint(x: 0, y: offsetY - (previewGrid.bounds.height - height) / 2)
             }
         }
         posePreview(effectiveSide: effectiveSide, pinch: pinch)
@@ -903,8 +932,11 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: false)
+        // A tap during a settle only ends it: the index path belongs to the level being left.
+        let wasSettling = isSettling
+        finishSettlingNow()
         // Rows take their taps in `tapRow`.
-        guard !gridLayout.drawsRows, indexPath.item < items.count, !isZooming else { return }
+        guard !wasSettling, !gridLayout.drawsRows, indexPath.item < items.count, !isZooming else { return }
         if isSelecting {
             let id = items[indexPath.item].id
             let selected = !isSelected(id)
@@ -919,6 +951,7 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
     /// 15 and 33 columns: a tap zooms in one level around the photo under the finger, as in
     /// Photos (only the sparser levels open a photo); in select mode it selects the photo.
     @objc private func tapRow(_ gesture: UITapGestureRecognizer) {
+        finishSettlingNow()
         guard gridLayout.drawsRows, !isZooming,
               let index = gridLayout.index(near: gesture.location(in: collectionView)), index < items.count else { return }
         if isSelecting {
@@ -1013,6 +1046,8 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        // The settle would otherwise scroll the grid back to where it planned when it ends.
+        finishSettlingNow()
         userScrollReported = false
     }
 
@@ -1095,7 +1130,7 @@ final class PlaceholderCache {
 extension PhotoGridViewController: UIGestureRecognizerDelegate {
     /// In select mode, a sideways drag starts selecting (vertical drags still scroll).
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === rowTap { return gridLayout.drawsRows && !isZooming }
+        if gestureRecognizer === rowTap { return gridLayout.drawsRows && pinch == nil }
         guard gestureRecognizer === selectPan else { return true }
         guard isSelecting, !isZooming else { return false }
         let velocity = selectPan.velocity(in: collectionView)
