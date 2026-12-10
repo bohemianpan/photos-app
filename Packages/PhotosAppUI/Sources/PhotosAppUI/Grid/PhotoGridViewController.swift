@@ -549,13 +549,16 @@ final class PhotoGridViewController: UIViewController {
         }
 
         if targetSide > gridLayout.itemSide * 1.0001 {
-            // Settling on bigger tiles: grow the denser grid shown now up to the target's
-            // tile size (it keeps covering the screen), then swap to the target in place.
+            // Settling on bigger tiles: the target takes over at once, in place under the
+            // fingers, so nothing moves once they lift. The denser grid shown until now keeps
+            // growing to the target's tile size as it fades out.
+            let grown = pose(effectiveSide: targetSide, pinch: pinch)
+            switchLevel(to: target, pinch: pinch)
+            collectionView.transform = .identity
+            let outgoing = fadingSnapshot
             settle({
-                self.applyPose(effectiveSide: targetSide, pinch: pinch)
+                outgoing?.transform = grown
             }, {
-                self.switchLevel(to: target, pinch: pinch)
-                self.collectionView.transform = .identity
                 self.finishSettling()
             })
         } else {
@@ -582,6 +585,10 @@ final class PhotoGridViewController: UIViewController {
     /// `effectiveSide` wide, with the anchor row under the fingers (clamped so the
     /// grid always covers the screen).
     private func applyPose(effectiveSide: CGFloat, pinch: Pinch) {
+        collectionView.transform = pose(effectiveSide: effectiveSide, pinch: pinch)
+    }
+
+    private func pose(effectiveSide: CGFloat, pinch: Pinch) -> CGAffineTransform {
         let scale = max(1, effectiveSide / max(gridLayout.itemSide, 0.01))
         let frame = gridLayout.frame(forItemAt: pinch.anchorIndex)
         let offsetY = collectionView.contentOffset.y
@@ -595,7 +602,7 @@ final class PhotoGridViewController: UIViewController {
             contentBottom: gridLayout.collectionViewContentSize.height - offsetY,
             viewportHeight: collectionView.bounds.height
         )
-        collectionView.transform = CGAffineTransform(translationX: 0, y: ty).scaledBy(x: scale, y: scale)
+        return CGAffineTransform(translationX: 0, y: ty).scaledBy(x: scale, y: scale)
     }
 
     /// Shows another level in place. The old level is snapshotted at low resolution
