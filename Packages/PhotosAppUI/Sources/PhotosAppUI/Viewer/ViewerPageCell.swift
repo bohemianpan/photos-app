@@ -71,6 +71,8 @@ final class ViewerPageCell: UICollectionViewCell {
     private var isFetchingVideo = false
     /// The original's size on the server, from the synced metadata.
     private var fileBytes: Int?
+    /// Replaces the spinner once the original's download reports progress.
+    private let originalProgress = DownloadProgressRing(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
 
     private(set) var item: TimelineItem?
     private var fileName = ""
@@ -131,6 +133,8 @@ final class ViewerPageCell: UICollectionViewCell {
         originalSpinner.color = .white
         originalSpinner.hidesWhenStopped = true
         contentView.addSubview(originalSpinner)
+        originalProgress.isHidden = true
+        contentView.addSubview(originalProgress)
 
         videoSpinner.color = .white
         videoSpinner.hidesWhenStopped = true
@@ -167,6 +171,7 @@ final class ViewerPageCell: UICollectionViewCell {
         videoProgressLabel.frame = CGRect(x: 0, y: videoSpinner.frame.maxY + 8, width: contentView.bounds.width, height: 18)
         let insets = contentView.safeAreaInsets
         originalSpinner.center = CGPoint(x: contentView.bounds.maxX - 28, y: insets.top + 64)
+        originalProgress.center = originalSpinner.center
     }
 
     override func prepareForReuse() {
@@ -179,7 +184,7 @@ final class ViewerPageCell: UICollectionViewCell {
         item = nil
         quality = .none
         previewImage = nil
-        originalSpinner.stopAnimating()
+        hideOriginalLoading()
     }
 
     private func cancelLoads() {
@@ -294,7 +299,7 @@ final class ViewerPageCell: UICollectionViewCell {
         settleWork?.cancel()
         originalTask?.cancel()
         originalTask = nil
-        originalSpinner.stopAnimating()
+        hideOriginalLoading()
         zoomView.resetZoom(animated: false)
         if quality == .original, let previewImage {
             zoomView.imageView.preferredImageDynamicRange = .standard
@@ -327,11 +332,15 @@ final class ViewerPageCell: UICollectionViewCell {
         let revision = item.thumbhash
         let previewSide = previewImage?.cgImage.map { max($0.width, $0.height) } ?? 0
         if !alreadyOnDisk { originalSpinner.startAnimating() }
+        let page = self
+        let reportProgress: @Sendable (Double) -> Void = { value in
+            Task { @MainActor in page.showDownloadProgress(value, assetID: id) }
+        }
         originalTask = Task { [weak self] in
             defer {
                 if self?.item?.id == id {
                     self?.originalTask = nil
-                    self?.originalSpinner.stopAnimating()
+                    self?.hideOriginalLoading()
                 }
             }
             do {
@@ -342,7 +351,7 @@ final class ViewerPageCell: UICollectionViewCell {
                     self.show(fullSize, quality: .original)
                     return
                 }
-                let url = try await media.originals.file(assetID: id, fileName: name)
+                let url = try await media.originals.file(assetID: id, fileName: name, progress: reportProgress)
                 let image = isRaw ? try await Self.decodeRaw(at: url) : try await Self.decodeOriginal(at: url)
                 guard let self, self.item?.id == id else { return }
                 self.zoomView.imageView.preferredImageDynamicRange = UserDefaults.standard.bool(forKey: PhotosSettings.fullHDR) ? .high : .standard
@@ -361,6 +370,20 @@ final class ViewerPageCell: UICollectionViewCell {
 
     private static func isRaw(fileName: String) -> Bool {
         rawExtensions.contains((fileName as NSString).pathExtension.lowercased())
+    }
+
+    /// Progress reports hop to the main actor and can arrive out of order or after the download ends.
+    private func showDownloadProgress(_ value: Double, assetID: String) {
+        guard item?.id == assetID, originalTask != nil else { return }
+        originalSpinner.stopAnimating()
+        originalProgress.isHidden = false
+        originalProgress.progress = max(originalProgress.progress, value)
+    }
+
+    private func hideOriginalLoading() {
+        originalSpinner.stopAnimating()
+        originalProgress.isHidden = true
+        originalProgress.progress = 0
     }
 
     /// A screen-sized image from a file, decoded off the main thread.
