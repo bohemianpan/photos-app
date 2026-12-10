@@ -151,8 +151,13 @@ final class PhotoGridCell: UICollectionViewCell {
 
         // On the phone: PhotoKit (fast, offline, and nothing asked of the server).
         if let localID = item.localID, let phone {
-            if phoneQuality == 0 { imageView.image = placeholder }
-            if case .cachedOnly(false) = loading { return }
+            if phoneQuality == 0, !showsThumbnail { imageView.image = placeholder }
+            if case .cachedOnly(false) = loading {
+                // The densest levels keep the placeholder. Photos without one (only on this
+                // iPhone) get the small thumbnail PhotoKit already stores instead.
+                if placeholder == nil { requestStoredPhoneImage(localID: localID, phone: phone) }
+                return
+            }
             requestPhoneImage(localID: localID, phone: phone, pixelSize: previewPixelSize ?? thumbnailPixelSize, quality: previewPixelSize == nil ? 1 : 2)
             return
         }
@@ -177,6 +182,22 @@ final class PhotoGridCell: UICollectionViewCell {
             if includingDisk {
                 loadThumbnailIfNeeded(pipeline: pipeline, maxPixelSize: thumbnailPixelSize, diskOnly: true)
             }
+        }
+    }
+
+    /// A 30-column tile is under 50 pixels wide.
+    private static let storedThumbnailPixelSize = 64
+
+    /// The densest levels show over a thousand tiles, so only PhotoKit's stored thumbnail:
+    /// cheap enough to need no cancelling, and replaced by `requestPhoneImage` at sparser levels.
+    private func requestStoredPhoneImage(localID: String, phone: PhoneImages) {
+        guard phoneQuality == 0, !showsThumbnail else { return }
+        let id = assetID
+        let size = CGSize(width: Self.storedThumbnailPixelSize, height: Self.storedThumbnailPixelSize)
+        phone.requestImage(localID: localID, pixelSize: size, fill: !isAspectFit, quality: .stored) { [weak self] image, _ in
+            guard let self, self.assetID == id, self.phoneQuality == 0 else { return }
+            self.imageView.image = image
+            self.showsThumbnail = true
         }
     }
 

@@ -65,9 +65,13 @@ final class PhoneImages {
     ) -> PHImageRequestID? {
         guard let asset = asset(localID) else { return nil }
         let options = PHImageRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = quality == .fast ? .opportunistic : .highQualityFormat
-        options.resizeMode = quality == .fast ? .fast : .exact
+        options.isNetworkAccessAllowed = quality != .stored
+        options.deliveryMode = switch quality {
+        case .stored: .fastFormat
+        case .fast: .opportunistic
+        case .high: .highQualityFormat
+        }
+        options.resizeMode = quality == .high ? .exact : .fast
         options.version = version
         return manager.requestImage(for: asset, targetSize: pixelSize, contentMode: fill ? .aspectFill : .aspectFit, options: options) { image, info in
             guard let image else { return }
@@ -76,7 +80,12 @@ final class PhoneImages {
         }
     }
 
-    enum Quality { case fast, high }
+    enum Quality {
+        /// The smallest thumbnail PhotoKit already keeps on the phone: one callback, never from iCloud.
+        case stored
+        case fast
+        case high
+    }
 
     /// A photo taken with the depth effect (Portrait) whose blur is an edit over the original,
     /// so the original can be shown instead ("Portrait Off").
