@@ -25,6 +25,8 @@ final class PhotoRowCell: UICollectionViewCell {
     /// Pixel size a tile's image is loaded at (the table's 40 px at 33 columns, 128 at 15).
     private var pixelSize = 0
     private var images: [UIImage?] = []
+    /// Tiles showing the table's square: its pixels, copied straight in when the tile is its size.
+    private var squares: [Data?] = []
     private var imageSizes: [Int] = []
     private var tilesSelected: [Bool] = []
     private var bitmap: CGContext?
@@ -33,6 +35,8 @@ final class PhotoRowCell: UICollectionViewCell {
     private var loadTask: Task<Void, Never>?
     private var isConfiguring = false
     private var contentsUpdateScheduled = false
+    /// Changes with each configuration, so late PhotoKit requests for an earlier row are dropped.
+    private var generation = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -59,37 +63,46 @@ final class PhotoRowCell: UICollectionViewCell {
     func configure(items: ArraySlice<TimelineItem>, columns: Int, pixelSize: Int, sources: Sources, isSelected: (String) -> Bool) {
         cancelLoading()
         isConfiguring = true
+        generation += 1
         self.items = Array(items)
         self.columns = columns
         self.pixelSize = pixelSize
         self.sources = sources
         images = Array(repeating: nil, count: self.items.count)
+        squares = Array(repeating: nil, count: self.items.count)
         imageSizes = Array(repeating: 0, count: self.items.count)
         tilesSelected = self.items.map { isSelected($0.id) }
         emptyColor = UIColor.systemGray5.resolvedColor(with: traitCollection).cgColor
         makeBitmap()
 
         let cloud = self.items.indices.filter { !isOnPhone(self.items[$0]) }
-        let squares = sources.table?.squares(for: cloud.map { (id: self.items[$0].id, revision: self.items[$0].thumbhash) }) ?? []
+        let stored = sources.table?.squares(for: cloud.map { (id: self.items[$0].id, revision: self.items[$0].thumbhash) }) ?? []
         for (position, index) in cloud.enumerated() {
             let item = self.items[index]
             if let cached = sources.pipeline.cachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize) {
                 images[index] = UIImage(cgImage: cached)
                 imageSizes[index] = pixelSize
-            } else if position < squares.count, let square = squares[position] {
-                images[index] = UIImage(cgImage: square)
+            } else if position < stored.count, let square = stored[position] {
+                squares[index] = square
                 imageSizes[index] = CompactThumbnailTable.side
             }
         }
-        for index in self.items.indices where isOnPhone(self.items[index]) {
-            requestPhoneImage(at: index)
-        }
         let dense = pixelSize <= CompactThumbnailTable.side
-        for index in self.items.indices where images[index] == nil {
+        for index in self.items.indices where images[index] == nil && squares[index] == nil {
             images[index] = sources.placeholders.image(for: self.items[index], dense: dense)
         }
         redrawAll()
         isConfiguring = false
+        // Photos on this iPhone a moment later, so a level change or a new row isn't held up by
+        // PhotoKit (its stored thumbnails usually arrive within the same frame).
+        let phoneTiles = self.items.indices.filter { isOnPhone(self.items[$0]) }
+        if !phoneTiles.isEmpty {
+            let generation = generation
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == generation else { return }
+                for index in phoneTiles { self.requestPhoneImage(at: index) }
+            }
+        }
         if !dense { loadSharperTiles(diskOnly: true) }
     }
 
@@ -116,6 +129,7 @@ final class PhotoRowCell: UICollectionViewCell {
                     guard let self, !Task.isCancelled, let image = result.image,
                           result.index < self.items.count, self.items[result.index].id == result.id else { continue }
                     self.images[result.index] = UIImage(cgImage: image)
+                    self.squares[result.index] = nil
                     self.imageSizes[result.index] = pixelSize
                     self.drawTiles([result.index])
                     self.scheduleContentsUpdate()
@@ -168,6 +182,7 @@ final class PhotoRowCell: UICollectionViewCell {
         let request = phone.requestImage(localID: localID, pixelSize: size, fill: true, quality: .stored) { [weak self] image, _ in
             guard let self, index < self.items.count, self.items[index].id == id else { return }
             self.images[index] = image
+            self.squares[index] = nil
             self.imageSizes[index] = self.pixelSize
             guard !self.isConfiguring else { return }
             self.drawTiles([index])
@@ -229,18 +244,23 @@ final class PhotoRowCell: UICollectionViewCell {
 
     /// Each photo cropped to its square, tinted when selected.
     private func drawTiles(_ indices: [Int]) {
-        guard let bitmap else { return }
+        guard let bitmap, let pixels = bitmap.data else { return }
         UIGraphicsPushContext(bitmap)
         defer { UIGraphicsPopContext() }
         let width = CGFloat(bitmap.width)
         let height = CGFloat(bitmap.height)
+        let side = CompactThumbnailTable.side
         for index in indices {
             let minX = (CGFloat(index) * width / CGFloat(columns)).rounded()
             let maxX = (CGFloat(index + 1) * width / CGFloat(columns)).rounded()
             let tile = CGRect(x: minX, y: 0, width: maxX - minX, height: height)
             bitmap.saveGState()
             bitmap.clip(to: tile)
-            if let image = images[index], image.size.width > 0, image.size.height > 0 {
+            if let square = squares[index], Int(tile.width) == side, Int(tile.height) == side {
+                // The table's square at its own size (33 columns): copied in, no drawing.
+                CompactThumbnailTable.expand(square, into: pixels + Int(tile.minX) * 4, bytesPerRow: bitmap.bytesPerRow)
+            } else if let image = images[index] ?? squares[index].flatMap(CompactThumbnailTable.image(fromSquare:)).map({ UIImage(cgImage: $0) }),
+                      image.size.width > 0, image.size.height > 0 {
                 let fill = max(tile.width / image.size.width, tile.height / image.size.height)
                 let size = CGSize(width: image.size.width * fill, height: image.size.height * fill)
                 image.draw(in: CGRect(x: tile.midX - size.width / 2, y: tile.midY - size.height / 2, width: size.width, height: size.height))
@@ -256,9 +276,17 @@ final class PhotoRowCell: UICollectionViewCell {
         }
     }
 
+    /// A copy of the pixels, since tiles are written into the bitmap directly.
     private func updateContents() {
         contentsUpdateScheduled = false
-        contentView.layer.contents = bitmap?.makeImage()
+        guard let bitmap, let pixels = bitmap.data,
+              let provider = CGDataProvider(data: Data(bytes: pixels, count: bitmap.bytesPerRow * bitmap.height) as CFData)
+        else { return }
+        contentView.layer.contents = CGImage(
+            width: bitmap.width, height: bitmap.height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: bitmap.bytesPerRow, space: bitmap.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: bitmap.bitmapInfo, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
     }
 
     /// Tiles that arrive together go up in one update.

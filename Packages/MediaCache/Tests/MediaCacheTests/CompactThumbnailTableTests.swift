@@ -40,12 +40,29 @@ import Testing
         #expect(table.store(photo(), id: "a", revision: "r1") != nil)
 
         let reopened = try CompactThumbnailTable(directory: folder)
-        let image = try #require(reopened.squares(for: [(id: "a", revision: "r1")]).first ?? nil)
+        let square = try #require(reopened.squares(for: [(id: "a", revision: "r1")]).first ?? nil)
+        let image = try #require(CompactThumbnailTable.image(fromSquare: square))
         #expect(image.width == CompactThumbnailTable.side && image.height == CompactThumbnailTable.side)
         let left = pixel(image, x: 2, y: 20)
         let right = pixel(image, x: 37, y: 20)
         #expect(left[0] > 200 && left[2] < 40)
         #expect(right[2] > 200 && right[0] < 40)
+    }
+
+    @Test func expandsASquareIntoAWiderBitmap() throws {
+        let table = try CompactThumbnailTable(directory: directory())
+        table.store(photo(), id: "a", revision: nil)
+        let square = try #require(table.squares(for: [(id: "a", revision: nil)]).first ?? nil)
+        let side = CompactThumbnailTable.side
+        let bytesPerRow = side * 3 * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * side)
+        pixels.withUnsafeMutableBytes { CompactThumbnailTable.expand(square, into: $0.baseAddress! + side * 4, bytesPerRow: bytesPerRow) }
+        // Little-endian xRGB: bytes are blue, green, red, then the unused one. Left of the square stays empty.
+        let left = (20 * bytesPerRow) + (side + 2) * 4
+        let right = (20 * bytesPerRow) + (2 * side - 3) * 4
+        #expect(pixels[left + 2] > 200 && pixels[left] < 40)
+        #expect(pixels[right] > 200 && pixels[right + 2] < 40)
+        #expect(pixels[20 * bytesPerRow + 4 * 4] == 0)
     }
 
     @Test func aNewRevisionReplacesTheSlot() throws {

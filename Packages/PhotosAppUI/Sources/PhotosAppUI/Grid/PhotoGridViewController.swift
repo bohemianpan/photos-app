@@ -283,6 +283,16 @@ final class PhotoGridViewController: UIViewController {
         return placeholders.image(for: item)
     }
 
+    /// A tile's stand-in until its thumbnail shows: the 33-column table's square for Cloud
+    /// photos (sharper, and cheaper than decoding a thumbhash), otherwise the thumbhash.
+    private func tilePlaceholder(for item: TimelineItem) -> UIImage? {
+        if let square = compactThumbnails?.squares(for: [(id: item.id, revision: item.thumbhash)]).first ?? nil,
+           let image = CompactThumbnailTable.image(fromSquare: square) {
+            return UIImage(cgImage: image)
+        }
+        return placeholders.image(for: item)
+    }
+
     /// The selection changed outside the grid (Deselect All, the selected-items sheet).
     func refreshSelection() {
         reconfigureVisibleCells()
@@ -892,7 +902,7 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
         let previewSize = collectionView === self.collectionView ? previewPixelSize(for: indexPath.item) : nil
         cell.configure(
             with: item,
-            placeholder: { placeholders.image(for: item) },
+            placeholder: { tilePlaceholder(for: item) },
             pipeline: pipeline,
             thumbnailPixelSize: tilePixelSize(columns: layout.columns),
             previewPixelSize: previewSize

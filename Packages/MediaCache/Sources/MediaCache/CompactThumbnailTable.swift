@@ -61,15 +61,15 @@ public final class CompactThumbnailTable: Sendable {
         slot(id: id, revision: revision) != nil
     }
 
-    /// The stored squares of several photos (nil where a photo has none for its revision). A grid
-    /// row's photos were stored close together, so nearby slots are read in one go.
-    public func squares(for photos: [(id: String, revision: String?)]) -> [CGImage?] {
+    /// The stored squares' pixels of several photos (nil where a photo has none for its revision).
+    /// A grid row's photos were stored close together, so nearby slots are read in one go.
+    public func squares(for photos: [(id: String, revision: String?)]) -> [Data?] {
         let keys = photos.map { (id: Self.hash($0.id), revision: Self.hash($0.revision ?? "")) }
         let slots: [Int?] = state.withLock { state in
             keys.map { key in state.slots[key.id].flatMap { $0.revision == key.revision ? $0.index : nil } }
         }
         let order = slots.indices.compactMap { position in slots[position].map { (position: position, slot: $0) } }.sorted { $0.slot < $1.slot }
-        var result = [CGImage?](repeating: nil, count: photos.count)
+        var result = [Data?](repeating: nil, count: photos.count)
         var start = 0
         while start < order.count {
             var end = start
@@ -82,7 +82,7 @@ public final class CompactThumbnailTable: Sendable {
             if read == run.count {
                 for entry in order[start...end] {
                     let offset = (entry.slot - first) * Self.slotBytes
-                    result[entry.position] = Self.makeImage(run.subdata(in: offset..<offset + Self.slotBytes))
+                    result[entry.position] = run.subdata(in: offset..<offset + Self.slotBytes)
                 }
             }
             start = end + 1
@@ -93,13 +93,37 @@ public final class CompactThumbnailTable: Sendable {
     /// Unused slots worth reading through rather than starting another read.
     private static let largestGapInOneRead = 16
 
-    private static func makeImage(_ pixels: Data) -> CGImage? {
+    /// A stored square as an image, for drawing it at another size.
+    public static func image(fromSquare pixels: Data) -> CGImage? {
         guard let provider = CGDataProvider(data: pixels as CFData) else { return nil }
         return CGImage(
             width: side, height: side, bitsPerComponent: 5, bitsPerPixel: 16,
             bytesPerRow: bytesPerRow, space: colorSpace, bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
         )
+    }
+
+    /// Writes a stored square into 32-bit pixels (xRGB in little-endian words, as in a bitmap
+    /// context with `noneSkipFirst` and `byteOrder32Little`), unscaled: `destination` is its top-left pixel.
+    public static func expand(_ square: Data, into destination: UnsafeMutableRawPointer, bytesPerRow destinationBytesPerRow: Int) {
+        square.withUnsafeBytes { source in
+            let stored = source.bindMemory(to: UInt16.self)
+            for row in 0..<side {
+                let output = (destination + row * destinationBytesPerRow).assumingMemoryBound(to: UInt32.self)
+                for column in 0..<side {
+                    let pixel = UInt32(UInt16(littleEndian: stored[row * side + column]))
+                    let red = expand((pixel >> 10) & 0x1f)
+                    let green = expand((pixel >> 5) & 0x1f)
+                    let blue = expand(pixel & 0x1f)
+                    output[column] = (0xff << 24 | red << 16 | green << 8 | blue).littleEndian
+                }
+            }
+        }
+    }
+
+    /// 5 bits to 8, so full intensity stays full.
+    private static func expand(_ value: UInt32) -> UInt32 {
+        value << 3 | value >> 2
     }
 
     /// Crops `source` to a centred square, stores it and returns the stored square.
