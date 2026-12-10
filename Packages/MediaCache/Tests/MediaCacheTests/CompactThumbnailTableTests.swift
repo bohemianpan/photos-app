@@ -1,0 +1,78 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import MediaCache
+
+@Suite struct CompactThumbnailTableTests {
+    private func directory() -> URL {
+        FileManager.default.temporaryDirectory.appending(path: "compact-tests-\(UUID().uuidString)")
+    }
+
+    /// Left half red, right half blue, 3:2.
+    private func photo() -> CGImage {
+        let context = CGContext(
+            data: nil, width: 120, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 60, height: 80))
+        context.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 60, y: 0, width: 60, height: 80))
+        return context.makeImage()!
+    }
+
+    /// RGBA of the pixel at (x, y), top-left origin.
+    private func pixel(_ image: CGImage, x: Int, y: Int) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        let context = CGContext(
+            data: &bytes, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let offset = (y * image.width + x) * 4
+        return Array(bytes[offset..<offset + 4])
+    }
+
+    @Test func storesACentredSquareThatSurvivesReopening() throws {
+        let folder = directory()
+        let table = try CompactThumbnailTable(directory: folder)
+        #expect(table.image(id: "a", revision: "r1") == nil)
+        #expect(table.store(photo(), id: "a", revision: "r1") != nil)
+
+        let reopened = try CompactThumbnailTable(directory: folder)
+        let image = try #require(reopened.image(id: "a", revision: "r1"))
+        #expect(image.width == CompactThumbnailTable.side && image.height == CompactThumbnailTable.side)
+        let left = pixel(image, x: 2, y: 20)
+        let right = pixel(image, x: 37, y: 20)
+        #expect(left[0] > 200 && left[2] < 40)
+        #expect(right[2] > 200 && right[0] < 40)
+    }
+
+    @Test func aNewRevisionReplacesTheSlot() throws {
+        let table = try CompactThumbnailTable(directory: directory())
+        table.store(photo(), id: "a", revision: "r1")
+        table.store(photo(), id: "b", revision: nil)
+        let bytes = table.byteCount
+        #expect(table.image(id: "a", revision: "r2") == nil)
+        table.store(photo(), id: "a", revision: "r2")
+        #expect(table.contains(id: "a", revision: "r2"))
+        #expect(!table.contains(id: "a", revision: "r1"))
+        #expect(table.byteCount == bytes)
+        #expect(table.contains(id: "b", revision: nil))
+    }
+
+    @Test func removedPhotosAreGoneAfterReopening() throws {
+        let folder = directory()
+        let table = try CompactThumbnailTable(directory: folder)
+        table.store(photo(), id: "a", revision: nil)
+        table.store(photo(), id: "b", revision: nil)
+        table.remove(ids: ["a"])
+        #expect(!table.contains(id: "a", revision: nil))
+        let reopened = try CompactThumbnailTable(directory: folder)
+        #expect(!reopened.contains(id: "a", revision: nil))
+        #expect(reopened.contains(id: "b", revision: nil))
+        reopened.removeAll()
+        #expect(reopened.byteCount == 0)
+        #expect(!reopened.contains(id: "b", revision: nil))
+    }
+}

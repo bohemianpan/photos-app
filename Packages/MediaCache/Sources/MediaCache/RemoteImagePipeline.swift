@@ -168,6 +168,7 @@ public actor RemoteImagePipeline {
         maxPixelSize: Int,
         revision: String? = nil,
         priority: RequestPriority = .visible,
+        cachesDecodedImage: Bool = true,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> CGImage {
         let memoryKey = Self.memoryKey(assetID, size, maxPixelSize)
@@ -185,7 +186,7 @@ public actor RemoteImagePipeline {
             disk.remove(diskKey)
             throw MediaError(kind: .undecodable, message: "An image from the server could not be decoded.")
         }
-        memory.insert(image, for: memoryKey)
+        if cachesDecodedImage { memory.insert(image, for: memoryKey) }
         return image
     }
 
@@ -200,6 +201,11 @@ public actor RemoteImagePipeline {
         else { return nil }
         memory.insert(image, for: memoryKey)
         return image
+    }
+
+    /// Decodes the image from the disk cache without keeping it in memory (bulk work).
+    public nonisolated func diskImage(assetID: String, size: CloudImageSize, maxPixelSize: Int) -> CGImage? {
+        disk.data(for: Self.diskKey(assetID, size)).flatMap { ImageDecoder.decode($0, maxPixelSize: maxPixelSize) }
     }
 
     /// Warms the disk cache without decoding (used for prefetching). True when the image is on disk.

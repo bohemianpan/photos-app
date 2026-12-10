@@ -87,19 +87,9 @@ extension LibrarySession {
 
     private func downloadAllThumbnails() async {
         guard OfflineSettings.downloadsAllThumbnails else { offlineWork.thumbnails = nil; return }
-        let me = account.userID
-        // Cloud items in the Library, Archive and shared libraries shown in the Library. Items on
-        // this iPhone show its own thumbnails; Hidden stays behind Face ID.
-        let rows = (try? await database.reader.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT a.id, a.thumbhash FROM remoteAsset a
-                WHERE a.deletedAt IS NULL AND a.thumbhash IS NOT NULL AND a.visibility IN ('timeline', 'archive')
-                  AND (a.ownerId = ?1 OR a.ownerId IN (SELECT sharedById FROM partner WHERE sharedWithId = ?1 AND inTimeline = 1))
-                  AND NOT EXISTS (SELECT 1 FROM localAsset l WHERE l.checksum = a.checksum AND l.isHidden = 0)
-                ORDER BY a.localDateTime DESC
-                """, arguments: [me]).map { (id: $0[0] as String, revision: $0[1] as String?) }
-        }) ?? []
+        let rows = await cloudOnlyThumbnailRows()
         let pipeline = pipeline
+        let table = compactThumbnails
         let missing = await Task.detached(priority: .utility) {
             rows.filter { !pipeline.isOnDisk(assetID: $0.id, size: .thumbnail) }
         }.value
@@ -113,7 +103,7 @@ extension LibrarySession {
             // Two at a time, behind anything the screen is waiting for (the limit is four).
             for _ in 0..<2 {
                 guard let item = next.next() else { break }
-                group.addTask { await pipeline.prefetch(assetID: item.id, size: .thumbnail, revision: item.revision, priority: .background) }
+                group.addTask { await Self.downloadThumbnail(item, pipeline: pipeline, table: table) }
             }
             while let ok = await group.next() {
                 count.done += ok ? 1 : 0
@@ -121,12 +111,73 @@ extension LibrarySession {
                 if count.done % 20 == 0 { offlineWork.thumbnails = count }
                 guard shouldContinueOffline() else { group.cancelAll(); break }
                 if let item = next.next() {
-                    group.addTask { await pipeline.prefetch(assetID: item.id, size: .thumbnail, revision: item.revision, priority: .background) }
+                    group.addTask { await Self.downloadThumbnail(item, pipeline: pipeline, table: table) }
                 }
             }
         }
         offlineWork.thumbnails = count
         Log.media.info("Download All Thumbnails: \(count.done) of \(count.total) on the phone, \(failed) failed")
+    }
+
+    /// Fetches one grid thumbnail and adds it to the 33-column grid's table.
+    private nonisolated static func downloadThumbnail(
+        _ item: (id: String, revision: String?), pipeline: RemoteImagePipeline, table: CompactThumbnailTable?
+    ) async -> Bool {
+        let ok = await pipeline.prefetch(assetID: item.id, size: .thumbnail, revision: item.revision, priority: .background)
+        if ok, let table, let image = pipeline.diskImage(assetID: item.id, size: .thumbnail, maxPixelSize: CompactThumbnailTable.sourcePixelSize) {
+            table.store(image, id: item.id, revision: item.revision)
+        }
+        return ok
+    }
+
+    /// Cloud items in the Library, Archive and shared libraries shown in the Library, newest
+    /// first. Items on this iPhone show its own thumbnails; Hidden stays behind Face ID.
+    private func cloudOnlyThumbnailRows() async -> [(id: String, revision: String?)] {
+        let me = account.userID
+        return (try? await database.reader.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT a.id, a.thumbhash FROM remoteAsset a
+                WHERE a.deletedAt IS NULL AND a.thumbhash IS NOT NULL AND a.visibility IN ('timeline', 'archive')
+                  AND (a.ownerId = ?1 OR a.ownerId IN (SELECT sharedById FROM partner WHERE sharedWithId = ?1 AND inTimeline = 1))
+                  AND NOT EXISTS (SELECT 1 FROM localAsset l WHERE l.checksum = a.checksum AND l.isHidden = 0)
+                ORDER BY a.localDateTime DESC
+                """, arguments: [me]).map { (id: $0[0] as String, revision: $0[1] as String?) }
+        }) ?? []
+    }
+
+    // MARK: 33-column thumbnails
+
+    /// Adds the grid thumbnails already on this iPhone to the 33-column grid's table, newest
+    /// first (decoding needs no network). Thumbnails downloaded later are added as they arrive.
+    func fillCompactThumbnails() {
+        guard let table = compactThumbnails, compactFillTask == nil else { return }
+        let pipeline = pipeline
+        compactFillTask = Task { [weak self] in
+            guard let rows = await self?.cloudOnlyThumbnailRows() else { return }
+            let started = ContinuousClock.now
+            let added = await Task.detached(priority: .utility) {
+                await withTaskGroup(of: Int.self) { group in
+                    let workers = 3
+                    for worker in 0..<workers {
+                        group.addTask {
+                            var added = 0
+                            for index in stride(from: worker, to: rows.count, by: workers) {
+                                guard !Task.isCancelled else { break }
+                                let row = rows[index]
+                                guard !table.contains(id: row.id, revision: row.revision),
+                                      let image = pipeline.diskImage(assetID: row.id, size: .thumbnail, maxPixelSize: CompactThumbnailTable.sourcePixelSize)
+                                else { continue }
+                                if table.store(image, id: row.id, revision: row.revision) != nil { added += 1 }
+                            }
+                            return added
+                        }
+                    }
+                    return await group.reduce(0, +)
+                }
+            }.value
+            Log.media.info("33-column thumbnails: added \(added) of \(rows.count) in \(ContinuousClock.now - started)")
+            self?.compactFillTask = nil
+        }
     }
 
     // MARK: Keep Offline

@@ -66,6 +66,9 @@ public final class LibrarySession {
     @ObservationIgnored let network = NetworkState()
     /// Download All Thumbnails and Keep Offline (LibrarySession+Offline).
     let offlineWork = OfflineWork()
+    /// The 33-column grid's thumbnails of Cloud photos (LibrarySession+Offline fills it).
+    let compactThumbnails: CompactThumbnailTable?
+    var compactFillTask: Task<Void, Never>?
     @ObservationIgnored var albumSyncRunning = false
 
     public private(set) var timeline = TimelineSnapshot()
@@ -120,6 +123,7 @@ public final class LibrarySession {
             downloader: URLSessionDownloader(session: mediaSession),
             source: { source.value }
         )
+        compactThumbnails = try? CompactThumbnailTable(directory: paths.mediaCache.appending(path: "Compact"))
         var offline = paths.offline
         try? FileManager.default.createDirectory(at: offline, withIntermediateDirectories: true)
         var excluded = URLResourceValues()
@@ -152,6 +156,7 @@ public final class LibrarySession {
             await pipeline.trimDiskCache(toBytes: Self.thumbnailCacheLimitBytes, keepingThumbnails: Self.keepsAllThumbnails)
             await originals.setLimit(Self.originalsCacheLimitBytes)
         }
+        fillCompactThumbnails()
     }
 
     func close() {
@@ -159,6 +164,7 @@ public final class LibrarySession {
         syncTask?.cancel()
         followUpTask?.cancel()
         hashTask?.cancel()
+        compactFillTask?.cancel()
         Task { [phoneLibrary] in await phoneLibrary.stopObserving() }
     }
 
@@ -520,8 +526,10 @@ public final class LibrarySession {
     }
 
     public func clearThumbnailCache() async {
+        compactFillTask?.cancel()
         await pipeline.clearMemory()
         await pipeline.trimDiskCache(toBytes: 0)
+        compactThumbnails?.removeAll()
     }
 
     /// New cache budgets; the caches shrink to fit straight away.
@@ -541,7 +549,8 @@ public final class LibrarySession {
     }
 
     public func thumbnailCacheSize() async -> (thumbnails: Int, previews: Int) {
-        await Task.detached { [pipeline] in pipeline.diskUsage() }.value
+        let usage = await Task.detached { [pipeline] in pipeline.diskUsage() }.value
+        return (usage.thumbnails + (compactThumbnails?.byteCount ?? 0), usage.previews)
     }
 
     /// Removes this account's database and caches from the phone.
@@ -562,6 +571,7 @@ public final class LibrarySession {
         }) ?? []
         guard !ids.isEmpty else { return }
         await pipeline.forget(assetIDs: ids)
+        compactThumbnails?.remove(ids: ids)
         await originals.forget(assetIDs: ids)
     }
 

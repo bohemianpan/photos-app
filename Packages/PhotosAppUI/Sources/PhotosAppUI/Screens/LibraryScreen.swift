@@ -214,6 +214,7 @@ struct PhotoGridView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> PhotoGridViewController {
         let controller = PhotoGridViewController(pipeline: session.pipeline, columns: columns)
         controller.phoneImages = session.phoneImages
+        controller.compactThumbnails = session.compactThumbnails
         controller.showsStatus = showsStatus && mode == .library
         controller.caption = caption
         controller.onColumnsChanged = { newValue in columns = newValue }

@@ -45,6 +45,8 @@ final class PhotoGridViewController: UIViewController {
     /// Builds the share screen for selected items (select mode's Share button).
     /// Photos on the phone load from here instead of the server.
     var phoneImages: PhoneImages?
+    /// The 33-column level's thumbnails of Cloud photos.
+    var compactThumbnails: CompactThumbnailTable?
     /// Phone / Cloud / both badges on tiles.
     var showsStatus = true {
         didSet {
@@ -647,7 +649,7 @@ final class PhotoGridViewController: UIViewController {
         switch columns {
         case ...5: Self.thumbnailPixelSize
         case ...15: 128
-        default: 64
+        default: CompactThumbnailTable.side
         }
     }
 
@@ -680,6 +682,7 @@ final class PhotoGridViewController: UIViewController {
         }
     }
 
+    /// Fills in the tiles still without a real thumbnail, nearest the middle of the screen first.
     private func loadCompactThumbnails() {
         let viewport = collectionView.bounds.inset(by: collectionView.adjustedContentInset)
         let indices = collectionView.indexPathsForVisibleItems
@@ -691,26 +694,20 @@ final class PhotoGridViewController: UIViewController {
             }
         let pixelSize = thumbnailPixelSize
         compactThumbnailTask = Task { [weak self] in
-            let batchSize = 16
-            for start in stride(from: 0, to: indices.count, by: batchSize) {
-                guard !Task.isCancelled, self?.isIdle == true else { return }
-                await withTaskGroup(of: Void.self) { group in
-                    for index in indices[start..<min(start + batchSize, indices.count)] {
-                        group.addTask { [weak self] in
-                            await self?.loadCompactThumbnail(at: index, pixelSize: pixelSize)
-                        }
+            await withTaskGroup(of: Void.self) { group in
+                for index in indices {
+                    group.addTask { [weak self] in
+                        await self?.loadCompactThumbnail(at: index, pixelSize: pixelSize)
                     }
                 }
-                // Yield a frame between batches of cached images.
-                try? await Task.sleep(for: .milliseconds(16))
             }
         }
     }
+
     private func loadCompactThumbnail(at index: Int, pixelSize: Int) async {
         guard let cell = collectionView.cellForItem(at: IndexPath(item: index, section: 0)) as? PhotoGridCell else { return }
-        await cell.loadCompactThumbnail(pipeline: pipeline, pixelSize: pixelSize)
+        await cell.loadCompactThumbnail(pipeline: pipeline, pixelSize: pixelSize, table: compactThumbnails)
     }
-
 }
 
 // MARK: - Data source, prefetching, delegate
@@ -734,7 +731,8 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
             pipeline: pipeline,
             thumbnailPixelSize: thumbnailPixelSize,
             previewPixelSize: previewSize,
-            loading: columns > 5 ? .compact : .network
+            loading: columns > 5 ? .compact : .network,
+            compactTable: compactThumbnails
         )
         if isIdle, let previewSize {
             cell.upgradeToPreview(pipeline: pipeline, maxPixelSize: previewSize)
