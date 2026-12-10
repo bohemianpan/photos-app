@@ -31,6 +31,14 @@ public struct MediaError: Error, LocalizedError, Sendable, Equatable {
 /// Downloads bytes for a URL request. Replaced in tests.
 public protocol MediaDownloader: Sendable {
     func download(_ request: URLRequest) async throws -> Data
+    /// Like `download(_:)`, also reporting progress 0...1 when the server sends the size.
+    func download(_ request: URLRequest, progress: @escaping @Sendable (Double) -> Void) async throws -> Data
+}
+
+extension MediaDownloader {
+    public func download(_ request: URLRequest, progress: @escaping @Sendable (Double) -> Void) async throws -> Data {
+        try await download(request)
+    }
 }
 
 public struct URLSessionDownloader: MediaDownloader {
@@ -50,8 +58,16 @@ public struct URLSessionDownloader: MediaDownloader {
     }
 
     public func download(_ request: URLRequest) async throws -> Data {
+        try await download(request, delegate: nil)
+    }
+
+    public func download(_ request: URLRequest, progress: @escaping @Sendable (Double) -> Void) async throws -> Data {
+        try await download(request, delegate: DataTaskProgressObserver(report: progress))
+    }
+
+    private func download(_ request: URLRequest, delegate: (any URLSessionTaskDelegate)?) async throws -> Data {
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request, delegate: delegate)
             guard let http = response as? HTTPURLResponse else {
                 throw MediaError(kind: .server, message: "Unexpected response loading an image.")
             }
@@ -68,6 +84,22 @@ public struct URLSessionDownloader: MediaDownloader {
         } catch let error as URLError {
             if error.code == .cancelled { throw CancellationError() }
             throw MediaError(kind: .network, message: "Loading an image failed: \(NetworkErrorDescription.describe(error))")
+        }
+    }
+}
+
+/// Reports a data task's progress. A task's own delegate is told when its task is created.
+private final class DataTaskProgressObserver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let report: @Sendable (Double) -> Void
+    private var observation: NSKeyValueObservation?
+
+    init(report: @escaping @Sendable (Double) -> Void) {
+        self.report = report
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        observation = task.progress.observe(\.fractionCompleted) { [report] progress, _ in
+            report(progress.fractionCompleted)
         }
     }
 }
@@ -135,7 +167,8 @@ public actor RemoteImagePipeline {
         size: CloudImageSize,
         maxPixelSize: Int,
         revision: String? = nil,
-        priority: RequestPriority = .visible
+        priority: RequestPriority = .visible,
+        progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> CGImage {
         let memoryKey = Self.memoryKey(assetID, size, maxPixelSize)
         if let cached = memory.image(for: memoryKey) { return cached }
@@ -145,7 +178,7 @@ public actor RemoteImagePipeline {
         if let stored = disk.data(for: diskKey) {
             data = stored
         } else {
-            data = try await download(assetID: assetID, size: size, revision: revision, priority: priority)
+            data = try await download(assetID: assetID, size: size, revision: revision, priority: priority, progress: progress)
         }
         try Task.checkCancellation()
         guard let image = ImageDecoder.decode(data, maxPixelSize: maxPixelSize) else {
@@ -227,7 +260,8 @@ public actor RemoteImagePipeline {
         assetID: String,
         size: CloudImageSize,
         revision: String?,
-        priority: RequestPriority
+        priority: RequestPriority,
+        progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> Data {
         let key = Self.diskKey(assetID, size)
         if let data = disk.data(for: key) { return data }
@@ -247,7 +281,13 @@ public actor RemoteImagePipeline {
             let task = Task { [limiter, downloader, source, disk] in
                 try await limiter.run(priority: priority) {
                     guard let current = await source() else { throw MediaError.offline }
-                    let data = try await downloader.download(current.imageRequest(assetID: assetID, size: size))
+                    let request = current.imageRequest(assetID: assetID, size: size)
+                    let data: Data
+                    if let progress {
+                        data = try await downloader.download(request, progress: progress)
+                    } else {
+                        data = try await downloader.download(request)
+                    }
                     disk.store(data, for: key)
                     return data
                 }

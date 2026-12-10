@@ -71,8 +71,14 @@ final class ViewerPageCell: UICollectionViewCell {
     private var isFetchingVideo = false
     /// The original's size on the server, from the synced metadata.
     private var fileBytes: Int?
-    /// Replaces the spinner once the original's download reports progress.
-    private let originalProgress = DownloadProgressRing(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
+    /// Replaces the spinner once a download reports progress.
+    private let downloadRing = DownloadProgressRing(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
+    /// The download the ring shows: a RAW's full-size server preview, then the original if there's none.
+    private var downloadStage: DownloadStage?
+
+    private enum DownloadStage {
+        case fullSize, original
+    }
 
     private(set) var item: TimelineItem?
     private var fileName = ""
@@ -133,8 +139,8 @@ final class ViewerPageCell: UICollectionViewCell {
         originalSpinner.color = .white
         originalSpinner.hidesWhenStopped = true
         contentView.addSubview(originalSpinner)
-        originalProgress.isHidden = true
-        contentView.addSubview(originalProgress)
+        downloadRing.isHidden = true
+        contentView.addSubview(downloadRing)
 
         videoSpinner.color = .white
         videoSpinner.hidesWhenStopped = true
@@ -171,7 +177,7 @@ final class ViewerPageCell: UICollectionViewCell {
         videoProgressLabel.frame = CGRect(x: 0, y: videoSpinner.frame.maxY + 8, width: contentView.bounds.width, height: 18)
         let insets = contentView.safeAreaInsets
         originalSpinner.center = CGPoint(x: contentView.bounds.maxX - 28, y: insets.top + 64)
-        originalProgress.center = originalSpinner.center
+        downloadRing.center = originalSpinner.center
     }
 
     override func prepareForReuse() {
@@ -331,11 +337,11 @@ final class ViewerPageCell: UICollectionViewCell {
         let isRaw = Self.isRaw(fileName: name)
         let revision = item.thumbhash
         let previewSide = previewImage?.cgImage.map { max($0.width, $0.height) } ?? 0
+        let triesFullSize = isRaw && !alreadyOnDisk
         if !alreadyOnDisk { originalSpinner.startAnimating() }
-        let page = self
-        let reportProgress: @Sendable (Double) -> Void = { value in
-            Task { @MainActor in page.showDownloadProgress(value, assetID: id) }
-        }
+        downloadStage = triesFullSize ? .fullSize : .original
+        let fullSizeProgress = progressReporter(assetID: id, stage: .fullSize)
+        let originalProgress = progressReporter(assetID: id, stage: .original)
         originalTask = Task { [weak self] in
             defer {
                 if self?.item?.id == id {
@@ -345,13 +351,19 @@ final class ViewerPageCell: UICollectionViewCell {
             }
             do {
                 // A RAW original is large, so the server's full-size rendition comes first when it has one.
-                if isRaw, !alreadyOnDisk,
-                   let fullSize = try await Self.serverFullSize(assetID: id, pipeline: media.pipeline, revision: revision, largerThan: previewSide) {
+                if triesFullSize {
+                    let fullSize = try await Self.serverFullSize(
+                        assetID: id, pipeline: media.pipeline, revision: revision, largerThan: previewSide, progress: fullSizeProgress
+                    )
                     guard let self, self.item?.id == id else { return }
-                    self.show(fullSize, quality: .original)
-                    return
+                    if let fullSize {
+                        self.show(fullSize, quality: .original)
+                        return
+                    }
+                    self.downloadStage = .original
+                    self.downloadRing.progress = 0
                 }
-                let url = try await media.originals.file(assetID: id, fileName: name, progress: reportProgress)
+                let url = try await media.originals.file(assetID: id, fileName: name, progress: originalProgress)
                 let image = isRaw ? try await Self.decodeRaw(at: url) : try await Self.decodeOriginal(at: url)
                 guard let self, self.item?.id == id else { return }
                 self.zoomView.imageView.preferredImageDynamicRange = UserDefaults.standard.bool(forKey: PhotosSettings.fullHDR) ? .high : .standard
@@ -372,18 +384,27 @@ final class ViewerPageCell: UICollectionViewCell {
         rawExtensions.contains((fileName as NSString).pathExtension.lowercased())
     }
 
-    /// Progress reports hop to the main actor and can arrive out of order or after the download ends.
-    private func showDownloadProgress(_ value: Double, assetID: String) {
-        guard item?.id == assetID, originalTask != nil else { return }
+    /// Download progress arrives on a background thread, so it hops to the main actor.
+    private func progressReporter(assetID: String, stage: DownloadStage) -> @Sendable (Double) -> Void {
+        let page = self
+        return { value in
+            Task { @MainActor in page.showDownloadProgress(value, assetID: assetID, stage: stage) }
+        }
+    }
+
+    /// Reports can arrive out of order, or after their download has ended or been replaced.
+    private func showDownloadProgress(_ value: Double, assetID: String, stage: DownloadStage) {
+        guard item?.id == assetID, originalTask != nil, downloadStage == stage else { return }
         originalSpinner.stopAnimating()
-        originalProgress.isHidden = false
-        originalProgress.progress = max(originalProgress.progress, value)
+        downloadRing.isHidden = false
+        downloadRing.progress = max(downloadRing.progress, value)
     }
 
     private func hideOriginalLoading() {
         originalSpinner.stopAnimating()
-        originalProgress.isHidden = true
-        originalProgress.progress = 0
+        downloadRing.isHidden = true
+        downloadRing.progress = 0
+        downloadStage = nil
     }
 
     /// A screen-sized image from a file, decoded off the main thread.
@@ -401,9 +422,12 @@ final class ViewerPageCell: UICollectionViewCell {
     /// The server's full-size JPEG of a RAW, or nil when it has none: Immich then sends the
     /// ordinary preview, which is no larger than the one already shown.
     @concurrent
-    private static func serverFullSize(assetID: String, pipeline: RemoteImagePipeline, revision: String?, largerThan previewSide: Int) async throws -> UIImage? {
+    private static func serverFullSize(
+        assetID: String, pipeline: RemoteImagePipeline, revision: String?, largerThan previewSide: Int,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> UIImage? {
         do {
-            let image = try await pipeline.image(assetID: assetID, size: .fullsize, maxPixelSize: 6048, revision: revision)
+            let image = try await pipeline.image(assetID: assetID, size: .fullsize, maxPixelSize: 6048, revision: revision, progress: progress)
             guard max(image.width, image.height) > previewSide else { return nil }
             return UIImage(cgImage: image)
         } catch is CancellationError {
