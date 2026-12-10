@@ -35,8 +35,13 @@ private func metrics(_ columns: Int, count: Int = 12_501) -> GridMetrics {
         #expect(grid.contentHeight == 0)
     }
 
-    @Test func thirtyColumnsAreTiny() {
-        #expect(GridLevels.side(columns: 30, width: width) < 14)
+    @Test func denseLevelsFillTheWidthWithoutGaps() {
+        for columns in [15, 33] {
+            #expect(GridLevels.side(columns: columns, width: width) == width / CGFloat(columns))
+        }
+        #expect(GridLevels.restoredColumns(30) == 33)
+        #expect(GridLevels.restoredColumns(15) == 15)
+        #expect(GridLevels.restoredColumns(0) == 5)
         #expect(GridLevels.side(columns: 1, width: width) == width)
     }
 }
@@ -94,7 +99,7 @@ private func metrics(_ columns: Int, count: Int = 12_501) -> GridMetrics {
         #expect(ZoomMath.coveringLevel(effectiveSide: side(5) * 1.3, width: width) == 5)
         #expect(ZoomMath.coveringLevel(effectiveSide: side(5) * 0.95, width: width) == 15)
         #expect(ZoomMath.coveringLevel(effectiveSide: side(3) * 1.01, width: width) == 3)
-        #expect(ZoomMath.coveringLevel(effectiveSide: 1, width: width) == 30)
+        #expect(ZoomMath.coveringLevel(effectiveSide: 1, width: width) == 33)
         #expect(ZoomMath.coveringLevel(effectiveSide: 5000, width: width) == 1)
     }
 
@@ -103,7 +108,7 @@ private func metrics(_ columns: Int, count: Int = 12_501) -> GridMetrics {
         let mean = sqrt(side(5) * side(15))
         #expect(ZoomMath.nearestLevel(effectiveSide: mean * 1.05, width: width) == 5)
         #expect(ZoomMath.nearestLevel(effectiveSide: mean * 0.95, width: width) == 15)
-        #expect(ZoomMath.nearestLevel(effectiveSide: side(30), width: width) == 30)
+        #expect(ZoomMath.nearestLevel(effectiveSide: side(33), width: width) == 33)
     }
 
     @Test func hysteresisKeepsTheCurrentLevelNearItsEdge() {
@@ -120,7 +125,7 @@ private func metrics(_ columns: Int, count: Int = 12_501) -> GridMetrics {
     @Test func shownLevelIsNeverDrawnBelowNaturalSize() {
         // Sweep tile sizes up and down with hysteresis: the shown level's tiles never exceed the effective size.
         var current = 5
-        let sizes = stride(from: side(1), through: side(30), by: -1.0).map { $0 } + stride(from: side(30), through: side(1), by: 1.0).map { $0 }
+        let sizes = stride(from: side(1), through: side(33), by: -1.0).map { $0 } + stride(from: side(33), through: side(1), by: 1.0).map { $0 }
         for e in sizes {
             current = ZoomMath.coveringLevel(effectiveSide: e, width: width, current: current)
             #expect(side(current) <= e * 1.0001, "level \(current) shown at size \(e)")
@@ -138,13 +143,13 @@ private func metrics(_ columns: Int, count: Int = 12_501) -> GridMetrics {
     @Test func clampStopsAtTheFirstAndLastLevels() {
         let (big, bigClamped) = ZoomMath.clampSide(side(1) * 1.3, width: width)
         #expect(big == side(1) && bigClamped)
-        let (tiny, tinyClamped) = ZoomMath.clampSide(side(30) * 0.5, width: width)
-        #expect(tiny == side(30) && tinyClamped)
+        let (tiny, tinyClamped) = ZoomMath.clampSide(side(33) * 0.5, width: width)
+        #expect(tiny == side(33) && tinyClamped)
         #expect(ZoomMath.clampSide(side(5), width: width).clamped == false)
     }
 
     @Test func slowReleasesDontJumpLevels() {
-        // A small, moderately quick pinch-out from 5 columns stays on 5 or the next level, never 30.
+        // A small, moderately quick pinch-out from 5 columns stays on 5 or the next level, never 33.
         for velocity in [-0.5, -1.0, -1.4] {
             let projected = ZoomMath.projectedScale(0.97, velocity: velocity)
             #expect(projected == 0.97)
@@ -154,7 +159,7 @@ private func metrics(_ columns: Int, count: Int = 12_501) -> GridMetrics {
 
     @Test func quickPinchStillCrossesSeveralLevels() {
         let projected = ZoomMath.projectedScale(0.6, velocity: -12)
-        #expect(ZoomMath.nearestLevel(effectiveSide: side(3) * projected, width: width) == 30)
+        #expect(ZoomMath.nearestLevel(effectiveSide: side(3) * projected, width: width) == 33)
     }
 
     @Test(arguments: [1.0, 1.7, 3.2])

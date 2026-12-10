@@ -117,17 +117,19 @@ public struct GridMetrics: Sendable, Equatable {
     }
 }
 
-/// The zoom levels: 1 (uncropped), 3, 5, 15 and 30 columns.
+/// The zoom levels: 1 (uncropped), 3, 5, 15 and 33 columns.
 public enum GridLevels {
-    public static let columns = [1, 3, 5, 15, 30]
+    public static let columns = [1, 3, 5, 15, 33]
 
-    /// Gaps shrink at the dense levels so tiles don't drown in spacing.
+    /// Migrate the previously saved densest level to its new column count.
+    public static func restoredColumns(_ savedColumns: Int) -> Int {
+        if savedColumns == 30 { return 33 }
+        return columns.contains(savedColumns) ? savedColumns : 5
+    }
+
+    /// The two compact levels lay thumbnails edge to edge.
     public static func spacing(columns: Int) -> CGFloat {
-        switch columns {
-        case ...5: 2
-        case ...15: 1
-        default: 0.5
-        }
+        columns <= 5 ? 2 : 0
     }
 
     public static func side(columns: Int, width: CGFloat) -> CGFloat {
@@ -155,7 +157,7 @@ public enum ZoomMath {
         return exp(adjusted)
     }
 
-    /// Clamps a tile size to the range the levels cover (no over-zoom past 1 or 30 columns).
+    /// Clamps a tile size to the range the levels cover (no over-zoom past 1 or 33 columns).
     /// Returns whether the clamp kicked in, for the haptic stop.
     public static func clampSide(_ side: CGFloat, width: CGFloat, levels: [Int] = GridLevels.columns) -> (side: CGFloat, clamped: Bool) {
         let sides = levels.map { GridLevels.side(columns: $0, width: width) }
@@ -182,7 +184,7 @@ public enum ZoomMath {
         return sorted.first { GridLevels.side(columns: $0, width: width) <= effectiveSide * 1.0001 } ?? sorted.last!
     }
 
-    /// The level whose tile size is nearest `effectiveSide` in log terms (so 3→5 and 15→30 feel equally far).
+    /// The level whose tile size is nearest `effectiveSide` in log terms.
     public static func nearestLevel(effectiveSide: CGFloat, width: CGFloat, levels: [Int] = GridLevels.columns) -> Int {
         let target = log(max(effectiveSide, 0.01))
         return levels.min { a, b in

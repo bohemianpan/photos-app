@@ -13,7 +13,7 @@ import UIKit
 /// so the grid always overfills the screen and tiles look soft; as the scale passes
 /// a level, tiles swap in place (centred levels line up) with the old ones blurring
 /// out. On release a quick pinch carries on to further levels; the grid settles on
-/// the nearest one. Zoom stops at 1 and 30 columns with a light tap.
+/// the nearest one. Zoom stops at 1 and 33 columns with a light tap.
 final class PhotoGridViewController: UIViewController {
     /// Server thumbnails are at most ~250 px, so every level shares one decoded size.
     static let thumbnailPixelSize = 256
@@ -116,7 +116,7 @@ final class PhotoGridViewController: UIViewController {
 
     init(pipeline: RemoteImagePipeline, columns: Int) {
         self.pipeline = pipeline
-        self.columns = GridLevels.columns.contains(columns) ? columns : 5
+        self.columns = GridLevels.restoredColumns(columns)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -429,19 +429,20 @@ final class PhotoGridViewController: UIViewController {
     // MARK: Commands from the Library menus
 
     /// View Options › Zoom In / Zoom Out: one level, centred on the middle of the screen.
-    func stepZoom(in zoomIn: Bool) {
+    func stepZoom(in zoomIn: Bool, around itemIndex: Int? = nil) {
         guard !items.isEmpty, !isZooming, let level = GridLevels.columns.firstIndex(of: columns) else { return }
         let next = zoomIn ? level - 1 : level + 1
         guard GridLevels.columns.indices.contains(next) else {
             limitHaptics.impactOccurred()
             return
         }
-        let center = CGPoint(x: collectionView.bounds.midX, y: collectionView.contentOffset.y + collectionView.bounds.height / 2)
-        guard let index = gridLayout.index(near: center) else { return }
+        let center = CGPoint(x: collectionView.bounds.midX, y: collectionView.bounds.midY)
+        guard let index = itemIndex ?? gridLayout.index(near: center) else { return }
         let frame = gridLayout.frame(forItemAt: index)
-        let relativeY = min(max((center.y - frame.minY) / max(frame.height, 1), 0), 1)
+        let anchorY = itemIndex == nil ? center.y : frame.midY
+        let relativeY = min(max((anchorY - frame.minY) / max(frame.height, 1), 0), 1)
         let pinch = Pinch(startSide: gridLayout.itemSide, anchorIndex: index, anchorRelativeY: relativeY,
-                          fingerY: collectionView.bounds.height / 2, effectiveSide: gridLayout.itemSide)
+                          fingerY: anchorY - collectionView.contentOffset.y, effectiveSide: gridLayout.itemSide)
         switchLevel(to: GridLevels.columns[next], pinch: pinch)
         onColumnsChanged?(columns)
         reportScroll()
@@ -612,12 +613,12 @@ final class PhotoGridViewController: UIViewController {
         let bounds = target.offsetBounds(viewportHeight: collectionView.bounds.height, insetTop: insets.top, insetBottom: insets.bottom)
         let offsetY = min(max(anchorY - pinch.fingerY, bounds.lowerBound), bounds.upperBound)
 
+        columns = level
         UIView.performWithoutAnimation {
             gridLayout.setColumns(level)
             collectionView.contentOffset = CGPoint(x: 0, y: offsetY)
             collectionView.layoutIfNeeded()
         }
-        columns = level
         levelHaptics.selectionChanged()
     }
 
@@ -725,7 +726,7 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: false)
-        guard indexPath.item < items.count, !isZooming, let presenter = presenterForViewer() else { return }
+        guard indexPath.item < items.count, !isZooming else { return }
         if isSelecting {
             let id = items[indexPath.item].id
             let selected = !isSelected(id)
@@ -734,6 +735,15 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
             UISelectionFeedbackGenerator().selectionChanged()
             return
         }
+        if columns > 5 {
+            stepZoom(in: true, around: indexPath.item)
+            return
+        }
+        openPhoto(at: indexPath.item)
+    }
+
+    private func openPhoto(at index: Int) {
+        guard items.indices.contains(index), let presenter = presenterForViewer() else { return }
         let placeholderFor: (TimelineItem) -> UIImage? = { [weak self] item in
             guard let self else { return nil }
             if item.localID != nil, let tile = self.visibleTileImage(for: item.id) { return tile }
@@ -742,7 +752,7 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
             }
             return self.placeholders.image(for: item)
         }
-        guard let viewer = makeViewer?(items, indexPath.item, self, placeholderFor) else { return }
+        guard let viewer = makeViewer?(items, index, self, placeholderFor) else { return }
         // The keyboard goes away (Search's field), then the photo opens on top.
         view.window?.endEditing(true)
         presenter.present(viewer, animated: true)
@@ -799,7 +809,7 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
             self.collectionView.layoutIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 SpatialSelfTest.say("opening item \(index + 1) of \(self.items.count)")
-                self.collectionView(self.collectionView, didSelectItemAt: path)
+                self.openPhoto(at: index)
             }
         }
     }
@@ -868,7 +878,7 @@ extension PhotoGridViewController: ViewerTransitionSource {
 
 // MARK: - Helpers
 
-/// Thumbhash placeholders, decoded once per asset. Sized for the 30-column level
+/// Thumbhash placeholders, decoded once per asset. Sized for the 33-column level
 /// (about 2,000 tiles on screen).
 @MainActor
 final class PlaceholderCache {

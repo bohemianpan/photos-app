@@ -4,7 +4,7 @@ import Persistence
 import Photos
 import UIKit
 
-/// One grid tile. Kept light because the 30-column level puts about 2,000 on
+/// One grid tile. Kept light because the 33-column level puts about 2,000 on
 /// screen: badges are created only when needed and the VoiceOver label is
 /// computed only when asked for.
 final class PhotoGridCell: UICollectionViewCell {
@@ -185,7 +185,7 @@ final class PhotoGridCell: UICollectionViewCell {
         }
     }
 
-    /// A 30-column tile is under 50 pixels wide.
+    /// A 33-column tile is under 50 pixels wide.
     private static let storedThumbnailPixelSize = 64
 
     /// The densest levels show over a thousand tiles, so only PhotoKit's stored thumbnail:
