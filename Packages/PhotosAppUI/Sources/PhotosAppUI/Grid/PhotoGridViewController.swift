@@ -86,6 +86,7 @@ final class PhotoGridViewController: UIViewController {
     private var autoScrollLink: CADisplayLink?
     private var autoScrollSpeed: CGFloat = 0
     private let placeholders = PlaceholderCache()
+    private var compactThumbnailTask: Task<Void, Never>?
     private var prefetchTasks: [String: Task<Void, Never>] = [:]
     private var didInitialScroll = false
     /// The tile hidden while a photo zooms to or from it.
@@ -171,6 +172,12 @@ final class PhotoGridViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         registerWithTabBar()
+        loadVisibleTilesIfIdle()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        compactThumbnailTask?.cancel()
     }
 
     /// iOS 26's tab bar shrinks while the tab's main scroll view scrolls (and fades its
@@ -381,6 +388,7 @@ final class PhotoGridViewController: UIViewController {
     }
 
     private func scrub(to fraction: CGFloat) {
+        compactThumbnailTask?.cancel()
         let insets = collectionView.adjustedContentInset
         let range = collectionView.contentSize.height - collectionView.bounds.height + insets.top + insets.bottom
         guard range > 0 else { return }
@@ -479,6 +487,7 @@ final class PhotoGridViewController: UIViewController {
 
     private func beginPinch(_ gesture: UIPinchGestureRecognizer) {
         guard !items.isEmpty, !isSettling else { return }
+        compactThumbnailTask?.cancel()
         // Hold the grid still: stop any deceleration and keep the two-finger pan from scrolling it.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         collectionView.panGestureRecognizer.isEnabled = false
@@ -587,6 +596,7 @@ final class PhotoGridViewController: UIViewController {
     /// cached thumbnails or blurred placeholders. The new level is scrolled so the
     /// anchor row is under the fingers.
     private func switchLevel(to level: Int, pinch: Pinch) {
+        compactThumbnailTask?.cancel()
         if let snapshot = collectionView.snapshotView(afterScreenUpdates: false) {
             fadingSnapshot?.removeFromSuperview()
             snapshot.bounds = CGRect(origin: .zero, size: collectionView.bounds.size)
@@ -633,13 +643,11 @@ final class PhotoGridViewController: UIViewController {
 
     // MARK: Loading policy per level
 
-    /// How tiles load at the current level. The densest levels show hundreds to
-    /// thousands of tiles, so they rely on placeholders and what's already cached.
-    private var tileLoading: PhotoGridCell.Loading {
+    private var thumbnailPixelSize: Int {
         switch columns {
-        case ...5: .network
-        case ...15: .cachedOnly(includingDisk: true)
-        default: .cachedOnly(includingDisk: false)
+        case ...5: Self.thumbnailPixelSize
+        case ...15: 128
+        default: 64
         }
     }
 
@@ -651,22 +659,58 @@ final class PhotoGridViewController: UIViewController {
     }
 
     private var isIdle: Bool {
-        !isZooming && !collectionView.isDragging && !collectionView.isDecelerating && !scrubber.isDragging
+        !isZooming && !collectionView.isDragging && !collectionView.isDecelerating
+            && !scrubber.isDragging && dragSelection == nil
     }
 
-    /// Once the grid is at rest: sharper previews at 3 and 1 columns, real thumbnails at 15.
-    /// Never mid-flick, to spare the Pi.
     private func loadVisibleTilesIfIdle() {
-        guard isIdle else { return }
+        guard isIdle, view.window != nil else { return }
+        compactThumbnailTask?.cancel()
+        if columns > 5 {
+            loadCompactThumbnails()
+            return
+        }
         for cell in collectionView.visibleCells {
             guard let cell = cell as? PhotoGridCell, let index = collectionView.indexPath(for: cell)?.item else { continue }
             if let size = previewPixelSize(for: index) {
                 cell.upgradeToPreview(pipeline: pipeline, maxPixelSize: size)
-            } else if columns > 5, columns <= 15 {
+            } else {
                 cell.loadThumbnailIfNeeded(pipeline: pipeline, maxPixelSize: Self.thumbnailPixelSize)
             }
         }
     }
+
+    private func loadCompactThumbnails() {
+        let viewport = collectionView.bounds.inset(by: collectionView.adjustedContentInset)
+        let indices = collectionView.indexPathsForVisibleItems
+            .map(\.item)
+            .filter { gridLayout.frame(forItemAt: $0).intersects(viewport) }
+            .sorted {
+                abs(gridLayout.frame(forItemAt: $0).midY - viewport.midY)
+                    < abs(gridLayout.frame(forItemAt: $1).midY - viewport.midY)
+            }
+        let pixelSize = thumbnailPixelSize
+        compactThumbnailTask = Task { [weak self] in
+            let batchSize = 16
+            for start in stride(from: 0, to: indices.count, by: batchSize) {
+                guard !Task.isCancelled, self?.isIdle == true else { return }
+                await withTaskGroup(of: Void.self) { group in
+                    for index in indices[start..<min(start + batchSize, indices.count)] {
+                        group.addTask { [weak self] in
+                            await self?.loadCompactThumbnail(at: index, pixelSize: pixelSize)
+                        }
+                    }
+                }
+                // Yield a frame between batches of cached images.
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+    }
+    private func loadCompactThumbnail(at index: Int, pixelSize: Int) async {
+        guard let cell = collectionView.cellForItem(at: IndexPath(item: index, section: 0)) as? PhotoGridCell else { return }
+        await cell.loadCompactThumbnail(pipeline: pipeline, pixelSize: pixelSize)
+    }
+
 }
 
 // MARK: - Data source, prefetching, delegate
@@ -682,20 +726,20 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
         cell.phone = phoneImages
         cell.showsStatus = showsStatus
         cell.caption = caption?(item)
+        cell.setDisplay(aspectFit: aspectRatioGrid, selectable: isSelecting, selected: isSelecting && isSelected(item.id))
         let previewSize = previewPixelSize(for: indexPath.item)
         cell.configure(
             with: item,
             placeholder: placeholders.image(for: item, dense: columns > 15),
             pipeline: pipeline,
-            thumbnailPixelSize: Self.thumbnailPixelSize,
+            thumbnailPixelSize: thumbnailPixelSize,
             previewPixelSize: previewSize,
-            loading: tileLoading
+            loading: columns > 5 ? .compact : .network
         )
         if isIdle, let previewSize {
             cell.upgradeToPreview(pipeline: pipeline, maxPixelSize: previewSize)
         }
         cell.contentView.alpha = item.id == hiddenTileID ? 0 : 1
-        cell.setDisplay(aspectFit: aspectRatioGrid, selectable: isSelecting, selected: isSelecting && isSelected(item.id))
         return cell
     }
 
@@ -825,6 +869,7 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        compactThumbnailTask?.cancel()
         userScrollReported = false
     }
 
@@ -919,6 +964,7 @@ extension PhotoGridViewController: UIGestureRecognizerDelegate {
         switch gesture.state {
         case .began:
             guard let index = gridLayout.index(near: location), index < items.count else { return }
+            compactThumbnailTask?.cancel()
             let selecting = !isSelected(items[index].id)
             dragSelection = DragSelection(startIndex: index, selecting: selecting, location: location)
             updateDragSelection()
@@ -931,6 +977,7 @@ extension PhotoGridViewController: UIGestureRecognizerDelegate {
         default:
             dragSelection = nil
             stopAutoScroll()
+            loadVisibleTilesIfIdle()
             reportScroll()
         }
     }
