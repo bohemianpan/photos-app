@@ -1,9 +1,11 @@
 import Foundation
 
-/// Server image sizes: a small grid tile, or a screen-sized preview.
+/// Server image sizes: a small grid tile, a screen-sized preview, or a full-resolution
+/// JPEG the server renders from formats the phone can't show sharply (RAW).
 public enum CloudImageSize: String, Sendable, CaseIterable {
     case thumbnail
     case preview
+    case fullsize
 }
 
 /// Where an asset shows up: the Library, Archive, hidden (Live Photo motion parts) or Hidden (locked).

@@ -1,4 +1,5 @@
 import Core
+import CoreImage
 import ImageIO
 import MediaCache
 import Persistence
@@ -322,6 +323,9 @@ final class ViewerPageCell: UICollectionViewCell {
         }
         let name = fileName
         let alreadyOnDisk = media.originals.cachedFile(assetID: id) != nil
+        let isRaw = Self.isRaw(fileName: name)
+        let revision = item.thumbhash
+        let previewSide = previewImage?.cgImage.map { max($0.width, $0.height) } ?? 0
         if !alreadyOnDisk { originalSpinner.startAnimating() }
         originalTask = Task { [weak self] in
             defer {
@@ -331,8 +335,15 @@ final class ViewerPageCell: UICollectionViewCell {
                 }
             }
             do {
+                // A RAW original is large, so the server's full-size rendition comes first when it has one.
+                if isRaw, !alreadyOnDisk,
+                   let fullSize = try await Self.serverFullSize(assetID: id, pipeline: media.pipeline, revision: revision, largerThan: previewSide) {
+                    guard let self, self.item?.id == id else { return }
+                    self.show(fullSize, quality: .original)
+                    return
+                }
                 let url = try await media.originals.file(assetID: id, fileName: name)
-                let image = try await Self.decodeOriginal(at: url)
+                let image = isRaw ? try await Self.decodeRaw(at: url) : try await Self.decodeOriginal(at: url)
                 guard let self, self.item?.id == id else { return }
                 self.zoomView.imageView.preferredImageDynamicRange = UserDefaults.standard.bool(forKey: PhotosSettings.fullHDR) ? .high : .standard
                 self.show(image, quality: .original)
@@ -341,6 +352,15 @@ final class ViewerPageCell: UICollectionViewCell {
                 Log.media.info("Viewer original \(id, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             }
         }
+    }
+
+    private static let rawExtensions: Set<String> = [
+        "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "iiq", "k25", "kdc", "mef", "mos", "mrw",
+        "nef", "nrw", "orf", "ori", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
+    ]
+
+    private static func isRaw(fileName: String) -> Bool {
+        rawExtensions.contains((fileName as NSString).pathExtension.lowercased())
     }
 
     /// A screen-sized image from a file, decoded off the main thread.
@@ -352,6 +372,37 @@ final class ViewerPageCell: UICollectionViewCell {
                   kCGImageSourceCreateThumbnailWithTransform: true,
                   kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
               ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
+    /// The server's full-size JPEG of a RAW, or nil when it has none: Immich then sends the
+    /// ordinary preview, which is no larger than the one already shown.
+    @concurrent
+    private static func serverFullSize(assetID: String, pipeline: RemoteImagePipeline, revision: String?, largerThan previewSide: Int) async throws -> UIImage? {
+        do {
+            let image = try await pipeline.image(assetID: assetID, size: .fullsize, maxPixelSize: 6048, revision: revision)
+            guard max(image.width, image.height) > previewSide else { return nil }
+            return UIImage(cgImage: image)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Log.media.info("Viewer full-size preview \(assetID, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// Develops a RAW original's sensor data, capped at 6048 px. Image I/O would only give the
+    /// small JPEG embedded in the file. Falls back to that when Core Image can't read the camera.
+    @concurrent
+    private static func decodeRaw(at url: URL) async throws -> UIImage {
+        guard let filter = CIRAWFilter(imageURL: url) else { return try await decodeOriginal(at: url) }
+        let longestSide = max(filter.nativeSize.width, filter.nativeSize.height)
+        if longestSide > 6048 { filter.scaleFactor = Float(6048 / longestSide) }
+        guard let output = filter.outputImage,
+              let colorSpace = CGColorSpace(name: CGColorSpace.displayP3),
+              let image = CIContext(options: [.cacheIntermediates: false])
+                .createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: colorSpace)
+        else { return try await decodeOriginal(at: url) }
         return UIImage(cgImage: image)
     }
 
