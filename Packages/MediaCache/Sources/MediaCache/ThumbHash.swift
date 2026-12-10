@@ -2,7 +2,8 @@ import CoreGraphics
 import Foundation
 
 /// Decodes ThumbHash placeholders (https://evanw.github.io/thumbhash/), which
-/// Immich sends base64-encoded with every asset. Produces an image of at most 32×32.
+/// Immich sends base64-encoded with every asset. Produces an image of at most 32×32
+/// (or `maxSize`; the hash holds only a few cosine terms, so 8 looks the same on a small tile).
 public enum ThumbHash {
     public struct RGBA: Sendable {
         public let width: Int
@@ -10,8 +11,8 @@ public enum ThumbHash {
         public let pixels: [UInt8]
     }
 
-    public static func image(base64: String) -> CGImage? {
-        guard let data = Data(base64Encoded: base64), let rgba = decode(Array(data)) else { return nil }
+    public static func image(base64: String, maxSize: Int = 32) -> CGImage? {
+        guard let data = Data(base64Encoded: base64), let rgba = decode(Array(data), maxSize: maxSize) else { return nil }
         return makeImage(rgba)
     }
 
@@ -27,7 +28,7 @@ public enum ThumbHash {
         return Double(lx) / Double(ly)
     }
 
-    public static func decode(_ hash: [UInt8]) -> RGBA? {
+    public static func decode(_ hash: [UInt8], maxSize: Int = 32) -> RGBA? {
         guard hash.count >= 5, let ratio = approximateAspectRatio(hash) else { return nil }
 
         let header24 = Int(hash[0]) | Int(hash[1]) << 8 | Int(hash[2]) << 16
@@ -78,8 +79,9 @@ public enum ThumbHash {
             aAC = []
         }
 
-        let width = Int((ratio > 1 ? 32 : 32 * ratio).rounded())
-        let height = Int((ratio > 1 ? 32 / ratio : 32).rounded())
+        let size = Double(maxSize)
+        let width = Int((ratio > 1 ? size : size * ratio).rounded())
+        let height = Int((ratio > 1 ? size / ratio : size).rounded())
         guard width > 0, height > 0 else { return nil }
 
         var pixels = [UInt8](repeating: 0, count: width * height * 4)

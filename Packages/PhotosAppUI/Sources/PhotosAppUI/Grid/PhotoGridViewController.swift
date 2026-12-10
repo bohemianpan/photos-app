@@ -684,7 +684,7 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
         let previewSize = previewPixelSize(for: indexPath.item)
         cell.configure(
             with: item,
-            placeholder: placeholders.image(for: item),
+            placeholder: placeholders.image(for: item, dense: columns > 15),
             pipeline: pipeline,
             thumbnailPixelSize: Self.thumbnailPixelSize,
             previewPixelSize: previewSize,
@@ -873,17 +873,22 @@ extension PhotoGridViewController: ViewerTransitionSource {
 @MainActor
 final class PlaceholderCache {
     private let cache = NSCache<NSString, UIImage>()
+    private let denseCache = NSCache<NSString, UIImage>()
 
     init() {
         cache.countLimit = 6000
+        denseCache.countLimit = 6000
     }
 
-    func image(for item: TimelineItem) -> UIImage? {
+    /// `dense`: for the densest level, where a fast scroll decodes a hundred placeholders a
+    /// frame. Tiles there are under 50 px, so an 8 px decode (a sixteenth of the work) looks the same.
+    func image(for item: TimelineItem, dense: Bool = false) -> UIImage? {
         guard let hash = item.thumbhash else { return nil }
-        if let cached = cache.object(forKey: item.id as NSString) { return cached }
-        guard let cgImage = ThumbHash.image(base64: hash) else { return nil }
+        let store = dense ? denseCache : cache
+        if let cached = store.object(forKey: item.id as NSString) { return cached }
+        guard let cgImage = ThumbHash.image(base64: hash, maxSize: dense ? 8 : 32) else { return nil }
         let image = UIImage(cgImage: cgImage)
-        cache.setObject(image, forKey: item.id as NSString)
+        store.setObject(image, forKey: item.id as NSString)
         return image
     }
 }
