@@ -25,7 +25,12 @@ final class PhotoGridLayout: UICollectionViewLayout {
 
     var itemSide: CGFloat { metrics.side }
 
-    /// Must be called whenever the items change (before the collection view reloads).
+    /// 15 and 33 columns: the collection view's items are rows (`PhotoRowCell`), not photos.
+    static func drawsRows(columns: Int) -> Bool { columns > 5 }
+    var drawsRows: Bool { Self.drawsRows(columns: columns) }
+
+    /// Must be called whenever the items change (before the collection view reloads); it also
+    /// gives the number of photos.
     func setAspectRatios(_ ratios: [Double]) {
         aspectRatios = ratios
         ratiosVersion += 1
@@ -42,9 +47,10 @@ final class PhotoGridLayout: UICollectionViewLayout {
         super.prepare()
         guard let collectionView else { return }
         let width = collectionView.bounds.width
-        let count = collectionView.numberOfSections > 0 ? collectionView.numberOfItems(inSection: 0) : 0
+        // The photos, whether the collection view's items are photos or rows.
+        let count = aspectRatios.count
         var heights: HeightTable?
-        if columns == 1, aspectRatios.count == count {
+        if columns == 1 {
             if let cached = heightTable, cached.width == width, cached.version == ratiosVersion {
                 heights = cached.table
             } else {
@@ -81,12 +87,24 @@ final class PhotoGridLayout: UICollectionViewLayout {
     func index(near point: CGPoint) -> Int? { metrics.index(near: point) }
 
     override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
-        metrics.indexRange(minY: rect.minY, maxY: rect.maxY).map { attributes(at: $0) }
+        let photos = metrics.indexRange(minY: rect.minY, maxY: rect.maxY)
+        guard drawsRows else { return photos.map { attributes(at: $0) } }
+        guard !photos.isEmpty else { return [] }
+        return (photos.lowerBound / columns...(photos.upperBound - 1) / columns).map { rowAttributes(at: $0) }
     }
 
     override func layoutAttributesForItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
+        if drawsRows {
+            return indexPath.item < metrics.rows ? rowAttributes(at: indexPath.item) : nil
+        }
         guard indexPath.item < metrics.itemCount else { return nil }
         return attributes(at: indexPath.item)
+    }
+
+    private func rowAttributes(at row: Int) -> UICollectionViewLayoutAttributes {
+        let attributes = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: row, section: 0))
+        attributes.frame = CGRect(x: 0, y: CGFloat(row) * metrics.rowHeight, width: metrics.width, height: metrics.side)
+        return attributes
     }
 
     private func attributes(at index: Int) -> UICollectionViewLayoutAttributes {

@@ -4,18 +4,10 @@ import Persistence
 import Photos
 import UIKit
 
-/// One grid tile. Kept light because the 33-column level puts about 2,000 on
-/// screen: badges are created only when needed and the VoiceOver label is
-/// computed only when asked for.
+/// One grid tile at 1, 3 and 5 columns (15 and 33 columns draw whole rows: `PhotoRowCell`).
+/// Badges are created only when needed and the VoiceOver label is computed only when asked for.
 final class PhotoGridCell: UICollectionViewCell {
     static let reuseIdentifier = "PhotoGridCell"
-
-    enum Loading: Equatable {
-        /// Fetch the thumbnail from the server if it isn't cached.
-        case network
-        /// 15 and 33 columns: what's on the phone while moving; the network once settled.
-        case compact
-    }
 
     /// Below this tile width, badges are hidden (they'd be unreadable).
     private static let badgeMinimumSide: CGFloat = 40
@@ -43,9 +35,8 @@ final class PhotoGridCell: UICollectionViewCell {
     private var loadTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
     private var showsPreview = false
-    /// Pixel size of the thumbnail shown (0: the placeholder), so a denser level's image is replaced at sparser ones.
+    /// Pixel size of the thumbnail shown (0: the placeholder).
     private var shownPixelSize = 0
-    private var requestedStoredSize = 0
     /// Photos on the phone load from PhotoKit (set by the grid).
     var phone: PhoneImages?
     /// Phone / Cloud / both badge (Settings › Show Status on Tiles).
@@ -107,7 +98,6 @@ final class PhotoGridCell: UICollectionViewCell {
         item = nil
         showsPreview = false
         shownPixelSize = 0
-        requestedStoredSize = 0
         imageView.image = nil
     }
 
@@ -127,16 +117,14 @@ final class PhotoGridCell: UICollectionViewCell {
         accessibilityTraits = checked ? [.image, .button, .selected] : [.image, .button]
     }
 
-    /// Shows the best image already at hand (preview, thumbnail, the 33-column table's square),
-    /// otherwise the thumbhash placeholder, and loads the thumbnail if `loading` allows.
+    /// Shows the best image already in memory (preview, then thumbnail), otherwise the
+    /// thumbhash placeholder (made only then), and loads the thumbnail.
     func configure(
         with item: TimelineItem,
-        placeholder: UIImage?,
+        placeholder: () -> UIImage?,
         pipeline: RemoteImagePipeline,
         thumbnailPixelSize: Int,
-        previewPixelSize: Int?,
-        loading: Loading,
-        compactTable: CompactThumbnailTable? = nil
+        previewPixelSize: Int?
     ) {
         if assetID != item.id {
             loadTask?.cancel()
@@ -148,20 +136,14 @@ final class PhotoGridCell: UICollectionViewCell {
             phoneQuality = 0
             showsPreview = false
             shownPixelSize = 0
-            requestedStoredSize = 0
         }
         assetID = item.id
         self.item = item
         updateOverlay()
 
-        if loading == .compact {
-            configureCompact(item, placeholder: placeholder, pipeline: pipeline, pixelSize: thumbnailPixelSize, table: compactTable)
-            return
-        }
-
         // On the phone: PhotoKit (fast, offline, and nothing asked of the server).
         if let localID = item.localID, let phone {
-            if phoneQuality == 0, shownPixelSize == 0 { imageView.image = placeholder }
+            if phoneQuality == 0, shownPixelSize == 0 { imageView.image = placeholder() }
             requestPhoneImage(localID: localID, phone: phone, pixelSize: previewPixelSize ?? thumbnailPixelSize, quality: previewPixelSize == nil ? 1 : 2)
             return
         }
@@ -177,75 +159,8 @@ final class PhotoGridCell: UICollectionViewCell {
             shownPixelSize = thumbnailPixelSize
             return
         }
-        if shownPixelSize == 0 { imageView.image = placeholder }
+        if shownPixelSize == 0 { imageView.image = placeholder() }
         loadThumbnailIfNeeded(pipeline: pipeline, maxPixelSize: thumbnailPixelSize)
-    }
-
-    /// 15 and 33 columns, where a screen holds hundreds to thousands of tiles. Photos on this
-    /// iPhone show the thumbnail Photos itself keeps; Cloud photos the table's square, read
-    /// from disk without decoding. At 15 columns a sharper copy comes from the disk cache.
-    private func configureCompact(_ item: TimelineItem, placeholder: UIImage?, pipeline: RemoteImagePipeline, pixelSize: Int, table: CompactThumbnailTable?) {
-        if let localID = item.localID, let phone {
-            if shownPixelSize == 0 { imageView.image = placeholder }
-            requestStoredPhoneImage(localID: localID, phone: phone, pixelSize: pixelSize)
-            return
-        }
-        guard !showsPreview, shownPixelSize < pixelSize else { return }
-        if let cached = pipeline.cachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize) {
-            imageView.image = UIImage(cgImage: cached)
-            shownPixelSize = pixelSize
-            return
-        }
-        if shownPixelSize < CompactThumbnailTable.side, !isAspectFit,
-           let square = table?.image(id: item.id, revision: item.thumbhash) {
-            imageView.image = UIImage(cgImage: square)
-            shownPixelSize = CompactThumbnailTable.side
-        }
-        if shownPixelSize == 0 { imageView.image = placeholder }
-        if pixelSize > CompactThumbnailTable.side {
-            loadThumbnailIfNeeded(pipeline: pipeline, maxPixelSize: pixelSize, diskOnly: true)
-        }
-    }
-
-    /// PhotoKit's stored thumbnail: one callback, never from iCloud.
-    private func requestStoredPhoneImage(localID: String, phone: PhoneImages, pixelSize: Int) {
-        guard phoneQuality == 0, phoneRequest == nil, requestedStoredSize < pixelSize, shownPixelSize < pixelSize else { return }
-        requestedStoredSize = pixelSize
-        let id = assetID
-        let size = CGSize(width: pixelSize, height: pixelSize)
-        phone.requestImage(localID: localID, pixelSize: size, fill: !isAspectFit, quality: .stored) { [weak self] image, _ in
-            guard let self, self.assetID == id, self.requestedStoredSize == pixelSize,
-                  self.phoneQuality == 0, self.phoneRequest == nil else { return }
-            self.imageView.image = image
-            self.shownPixelSize = pixelSize
-        }
-    }
-
-    /// Once the grid settles at 15 or 33 columns: a Cloud photo's thumbnail from disk or the
-    /// server. It also goes into the 33-column table, so that level shows it at once from then on.
-    func loadCompactThumbnail(pipeline: RemoteImagePipeline, pixelSize: Int, table: CompactThumbnailTable?) async {
-        guard let item, item.isRemote, item.localID == nil || phone == nil,
-              !showsPreview, shownPixelSize < pixelSize, !Task.isCancelled else { return }
-        let fillsTable = pixelSize <= CompactThumbnailTable.side
-        do {
-            let image = try await pipeline.image(
-                assetID: item.id, size: .thumbnail,
-                maxPixelSize: fillsTable ? CompactThumbnailTable.sourcePixelSize : pixelSize,
-                revision: item.thumbhash, cachesDecodedImage: !fillsTable
-            )
-            var square: CGImage?
-            if let table { square = await Self.storeSquare(image, item: item, in: table) }
-            guard !Task.isCancelled, assetID == item.id, !showsPreview, shownPixelSize < pixelSize else { return }
-            imageView.image = UIImage(cgImage: fillsTable ? square ?? image : image)
-            shownPixelSize = pixelSize
-        } catch {
-            Self.logFailure(error, id: item.id, kind: "Thumbnail")
-        }
-    }
-
-    @concurrent
-    private nonisolated static func storeSquare(_ image: CGImage, item: TimelineItem, in table: CompactThumbnailTable) async -> CGImage? {
-        table.store(image, id: item.id, revision: item.thumbhash)
     }
 
     /// Asks PhotoKit for the tile image; `quality` 1 = thumbnail, 2 = big-tile preview.
@@ -270,8 +185,8 @@ final class PhotoGridCell: UICollectionViewCell {
         }
     }
 
-    /// Loads the thumbnail (from disk, or the server unless `diskOnly`).
-    func loadThumbnailIfNeeded(pipeline: RemoteImagePipeline, maxPixelSize: Int, diskOnly: Bool = false) {
+    /// Loads the thumbnail (from disk or the server).
+    func loadThumbnailIfNeeded(pipeline: RemoteImagePipeline, maxPixelSize: Int) {
         if let localID = item?.localID, let phone {
             requestPhoneImage(localID: localID, phone: phone, pixelSize: maxPixelSize, quality: 1)
             return
@@ -281,13 +196,7 @@ final class PhotoGridCell: UICollectionViewCell {
         loadTask = Task { [weak self] in
             defer { if self?.assetID == id { self?.loadTask = nil } }
             do {
-                let image: CGImage
-                if diskOnly {
-                    guard let cached = await pipeline.diskCachedImage(assetID: id, size: .thumbnail, maxPixelSize: maxPixelSize) else { return }
-                    image = cached
-                } else {
-                    image = try await pipeline.image(assetID: id, size: .thumbnail, maxPixelSize: maxPixelSize, revision: revision)
-                }
+                let image = try await pipeline.image(assetID: id, size: .thumbnail, maxPixelSize: maxPixelSize, revision: revision)
                 guard !Task.isCancelled, let self, self.assetID == id, !self.showsPreview, self.shownPixelSize < maxPixelSize else { return }
                 self.shownPixelSize = maxPixelSize
                 self.crossfade(to: image)

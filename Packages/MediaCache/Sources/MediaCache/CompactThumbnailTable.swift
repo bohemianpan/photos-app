@@ -61,17 +61,43 @@ public final class CompactThumbnailTable: Sendable {
         slot(id: id, revision: revision) != nil
     }
 
-    /// The stored square, or nil when the photo has none for this revision.
-    public func image(id: String, revision: String?) -> CGImage? {
-        guard let slot = slot(id: id, revision: revision) else { return nil }
-        var bytes = Data(count: Self.slotBytes)
-        let read = bytes.withUnsafeMutableBytes { buffer in
-            pread(pixelsFile, buffer.baseAddress, Self.slotBytes, off_t(slot * Self.slotBytes))
+    /// The stored squares of several photos (nil where a photo has none for its revision). A grid
+    /// row's photos were stored close together, so nearby slots are read in one go.
+    public func squares(for photos: [(id: String, revision: String?)]) -> [CGImage?] {
+        let keys = photos.map { (id: Self.hash($0.id), revision: Self.hash($0.revision ?? "")) }
+        let slots: [Int?] = state.withLock { state in
+            keys.map { key in state.slots[key.id].flatMap { $0.revision == key.revision ? $0.index : nil } }
         }
-        guard read == Self.slotBytes, let provider = CGDataProvider(data: bytes as CFData) else { return nil }
+        let order = slots.indices.compactMap { position in slots[position].map { (position: position, slot: $0) } }.sorted { $0.slot < $1.slot }
+        var result = [CGImage?](repeating: nil, count: photos.count)
+        var start = 0
+        while start < order.count {
+            var end = start
+            while end + 1 < order.count, order[end + 1].slot - order[end].slot <= Self.largestGapInOneRead { end += 1 }
+            let first = order[start].slot
+            var run = Data(count: (order[end].slot - first + 1) * Self.slotBytes)
+            let read = run.withUnsafeMutableBytes { buffer in
+                pread(pixelsFile, buffer.baseAddress, buffer.count, off_t(first * Self.slotBytes))
+            }
+            if read == run.count {
+                for entry in order[start...end] {
+                    let offset = (entry.slot - first) * Self.slotBytes
+                    result[entry.position] = Self.makeImage(run.subdata(in: offset..<offset + Self.slotBytes))
+                }
+            }
+            start = end + 1
+        }
+        return result
+    }
+
+    /// Unused slots worth reading through rather than starting another read.
+    private static let largestGapInOneRead = 16
+
+    private static func makeImage(_ pixels: Data) -> CGImage? {
+        guard let provider = CGDataProvider(data: pixels as CFData) else { return nil }
         return CGImage(
-            width: Self.side, height: Self.side, bitsPerComponent: 5, bitsPerPixel: 16,
-            bytesPerRow: Self.bytesPerRow, space: Self.colorSpace, bitmapInfo: CGBitmapInfo(rawValue: Self.bitmapInfo),
+            width: side, height: side, bitsPerComponent: 5, bitsPerPixel: 16,
+            bytesPerRow: bytesPerRow, space: colorSpace, bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
         )
     }

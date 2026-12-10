@@ -1,0 +1,273 @@
+import Core
+import MediaCache
+import Persistence
+import Photos
+import UIKit
+
+/// One row of the 15- and 33-column levels, drawn into a single bitmap the way the Photos app
+/// draws its dense grids: a screen is a few dozen rows instead of a thousand cells. Cloud
+/// photos come from the compact table (one read per row), photos on this iPhone from the
+/// thumbnail PhotoKit keeps, and sharper copies replace tiles as they load.
+final class PhotoRowCell: UICollectionViewCell {
+    static let reuseIdentifier = "PhotoRowCell"
+
+    /// What every row of a grid draws from.
+    struct Sources {
+        let pipeline: RemoteImagePipeline
+        let table: CompactThumbnailTable?
+        let phone: PhoneImages?
+        let placeholders: PlaceholderCache
+    }
+
+    private var items: [TimelineItem] = []
+    private var columns = 1
+    private var sources: Sources?
+    /// Pixel size a tile's image is loaded at (the table's 40 px at 33 columns, 128 at 15).
+    private var pixelSize = 0
+    private var images: [UIImage?] = []
+    private var imageSizes: [Int] = []
+    private var tilesSelected: [Bool] = []
+    private var bitmap: CGContext?
+    private var emptyColor = UIColor.systemGray5.cgColor
+    private var phoneRequests: [PHImageRequestID] = []
+    private var loadTask: Task<Void, Never>?
+    private var isConfiguring = false
+    private var contentsUpdateScheduled = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        contentView.layer.contentsGravity = .resize
+        isAccessibilityElement = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        cancelLoading()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // A new width (rotation): draw the row again at its new size.
+        guard !items.isEmpty, let bitmap, bitmap.width != Int((bounds.width * scale).rounded()) else { return }
+        makeBitmap()
+        redrawAll()
+    }
+
+    func configure(items: ArraySlice<TimelineItem>, columns: Int, pixelSize: Int, sources: Sources, isSelected: (String) -> Bool) {
+        cancelLoading()
+        isConfiguring = true
+        self.items = Array(items)
+        self.columns = columns
+        self.pixelSize = pixelSize
+        self.sources = sources
+        images = Array(repeating: nil, count: self.items.count)
+        imageSizes = Array(repeating: 0, count: self.items.count)
+        tilesSelected = self.items.map { isSelected($0.id) }
+        emptyColor = UIColor.systemGray5.resolvedColor(with: traitCollection).cgColor
+        makeBitmap()
+
+        let cloud = self.items.indices.filter { !isOnPhone(self.items[$0]) }
+        let squares = sources.table?.squares(for: cloud.map { (id: self.items[$0].id, revision: self.items[$0].thumbhash) }) ?? []
+        for (position, index) in cloud.enumerated() {
+            let item = self.items[index]
+            if let cached = sources.pipeline.cachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize) {
+                images[index] = UIImage(cgImage: cached)
+                imageSizes[index] = pixelSize
+            } else if position < squares.count, let square = squares[position] {
+                images[index] = UIImage(cgImage: square)
+                imageSizes[index] = CompactThumbnailTable.side
+            }
+        }
+        for index in self.items.indices where isOnPhone(self.items[index]) {
+            requestPhoneImage(at: index)
+        }
+        let dense = pixelSize <= CompactThumbnailTable.side
+        for index in self.items.indices where images[index] == nil {
+            images[index] = sources.placeholders.image(for: self.items[index], dense: dense)
+        }
+        redrawAll()
+        isConfiguring = false
+        if !dense { loadSharperTiles(diskOnly: true) }
+    }
+
+    /// Cloud tiles still below `pixelSize`: from the disk cache only while the grid moves, from
+    /// the server too once it has settled. They also go into the table, for the 33-column level.
+    func loadSharperTiles(diskOnly: Bool) {
+        guard let sources else { return }
+        let wanted = items.indices.filter { items[$0].isRemote && !isOnPhone(items[$0]) && imageSizes[$0] < pixelSize }
+        guard !wanted.isEmpty else { return }
+        loadTask?.cancel()
+        let requests = wanted.map { (index: $0, item: items[$0]) }
+        let pixelSize = pixelSize
+        let pipeline = sources.pipeline
+        let table = sources.table
+        loadTask = Task { [weak self] in
+            await withTaskGroup(of: (index: Int, id: String, image: CGImage?).self) { group in
+                for request in requests {
+                    group.addTask {
+                        let image = await Self.load(request.item, pixelSize: pixelSize, diskOnly: diskOnly, pipeline: pipeline, table: table)
+                        return (request.index, request.item.id, image)
+                    }
+                }
+                for await result in group {
+                    guard let self, !Task.isCancelled, let image = result.image,
+                          result.index < self.items.count, self.items[result.index].id == result.id else { continue }
+                    self.images[result.index] = UIImage(cgImage: image)
+                    self.imageSizes[result.index] = pixelSize
+                    self.drawTiles([result.index])
+                    self.scheduleContentsUpdate()
+                }
+            }
+        }
+    }
+
+    /// Tints the tiles whose selection changed.
+    func refreshSelection(_ isSelected: (String) -> Bool) {
+        let changed = items.indices.filter { isSelected(items[$0].id) != tilesSelected[$0] }
+        guard !changed.isEmpty else { return }
+        for index in changed { tilesSelected[index].toggle() }
+        drawTiles(changed)
+        updateContents()
+    }
+
+    override var accessibilityElements: [Any]? {
+        get {
+            let width = bounds.width / CGFloat(max(columns, 1))
+            return items.indices.map { index in
+                let element = UIAccessibilityElement(accessibilityContainer: self)
+                element.accessibilityLabel = Formatting.accessibilityLabel(for: items[index])
+                element.accessibilityTraits = tilesSelected[index] ? [.image, .button, .selected] : [.image, .button]
+                element.accessibilityFrameInContainerSpace = CGRect(x: CGFloat(index) * width, y: 0, width: width, height: bounds.height)
+                return element
+            }
+        }
+        set {}
+    }
+
+    // MARK: Loading
+
+    private func isOnPhone(_ item: TimelineItem) -> Bool {
+        item.localID != nil && sources?.phone != nil
+    }
+
+    private func cancelLoading() {
+        loadTask?.cancel()
+        loadTask = nil
+        for request in phoneRequests { sources?.phone?.cancel(request) }
+        phoneRequests.removeAll()
+    }
+
+    /// PhotoKit's stored thumbnail: no decoding, never from iCloud.
+    private func requestPhoneImage(at index: Int) {
+        guard let phone = sources?.phone, let localID = items[index].localID else { return }
+        let id = items[index].id
+        let size = CGSize(width: pixelSize, height: pixelSize)
+        let request = phone.requestImage(localID: localID, pixelSize: size, fill: true, quality: .stored) { [weak self] image, _ in
+            guard let self, index < self.items.count, self.items[index].id == id else { return }
+            self.images[index] = image
+            self.imageSizes[index] = self.pixelSize
+            guard !self.isConfiguring else { return }
+            self.drawTiles([index])
+            self.scheduleContentsUpdate()
+        }
+        if let request { phoneRequests.append(request) }
+    }
+
+    @concurrent
+    private nonisolated static func load(
+        _ item: TimelineItem, pixelSize: Int, diskOnly: Bool, pipeline: RemoteImagePipeline, table: CompactThumbnailTable?
+    ) async -> CGImage? {
+        let fillsTable = pixelSize <= CompactThumbnailTable.side
+        let decodeSize = fillsTable ? CompactThumbnailTable.sourcePixelSize : pixelSize
+        let image: CGImage
+        if diskOnly {
+            guard let cached = await pipeline.diskCachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: decodeSize) else { return nil }
+            image = cached
+        } else {
+            guard let loaded = try? await pipeline.image(
+                assetID: item.id, size: .thumbnail, maxPixelSize: decodeSize, revision: item.thumbhash, cachesDecodedImage: !fillsTable
+            ) else { return nil }
+            image = loaded
+        }
+        guard let table, !table.contains(id: item.id, revision: item.thumbhash) else { return image }
+        let square = table.store(image, id: item.id, revision: item.thumbhash)
+        return fillsTable ? square ?? image : image
+    }
+
+    // MARK: Drawing
+
+    private var scale: CGFloat {
+        traitCollection.displayScale > 0 ? traitCollection.displayScale : 3
+    }
+
+    /// Top-left origin, like UIKit drawing, so photos keep their orientation.
+    private func makeBitmap() {
+        let width = Int((bounds.width * scale).rounded())
+        let height = Int((bounds.height * scale).rounded())
+        guard width > 0, height > 0 else {
+            bitmap = nil
+            return
+        }
+        if let bitmap, bitmap.width == width, bitmap.height == height { return }
+        bitmap = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGImageByteOrderInfo.order32Little.rawValue
+        )
+        bitmap?.translateBy(x: 0, y: CGFloat(height))
+        bitmap?.scaleBy(x: 1, y: -1)
+        bitmap?.interpolationQuality = .medium
+    }
+
+    private func redrawAll() {
+        drawTiles(Array(items.indices))
+        updateContents()
+    }
+
+    /// Each photo cropped to its square, tinted when selected.
+    private func drawTiles(_ indices: [Int]) {
+        guard let bitmap else { return }
+        UIGraphicsPushContext(bitmap)
+        defer { UIGraphicsPopContext() }
+        let width = CGFloat(bitmap.width)
+        let height = CGFloat(bitmap.height)
+        for index in indices {
+            let minX = (CGFloat(index) * width / CGFloat(columns)).rounded()
+            let maxX = (CGFloat(index + 1) * width / CGFloat(columns)).rounded()
+            let tile = CGRect(x: minX, y: 0, width: maxX - minX, height: height)
+            bitmap.saveGState()
+            bitmap.clip(to: tile)
+            if let image = images[index], image.size.width > 0, image.size.height > 0 {
+                let fill = max(tile.width / image.size.width, tile.height / image.size.height)
+                let size = CGSize(width: image.size.width * fill, height: image.size.height * fill)
+                image.draw(in: CGRect(x: tile.midX - size.width / 2, y: tile.midY - size.height / 2, width: size.width, height: size.height))
+            } else {
+                bitmap.setFillColor(emptyColor)
+                bitmap.fill(tile)
+            }
+            if tilesSelected[index] {
+                bitmap.setFillColor(UIColor.systemBlue.withAlphaComponent(0.45).cgColor)
+                bitmap.fill(tile)
+            }
+            bitmap.restoreGState()
+        }
+    }
+
+    private func updateContents() {
+        contentsUpdateScheduled = false
+        contentView.layer.contents = bitmap?.makeImage()
+    }
+
+    /// Tiles that arrive together go up in one update.
+    private func scheduleContentsUpdate() {
+        guard !contentsUpdateScheduled else { return }
+        contentsUpdateScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.contentsUpdateScheduled else { return }
+            self.updateContents()
+        }
+    }
+}

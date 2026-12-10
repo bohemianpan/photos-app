@@ -36,11 +36,11 @@ import Testing
     @Test func storesACentredSquareThatSurvivesReopening() throws {
         let folder = directory()
         let table = try CompactThumbnailTable(directory: folder)
-        #expect(table.image(id: "a", revision: "r1") == nil)
+        #expect(table.squares(for: [(id: "a", revision: "r1")]) == [nil])
         #expect(table.store(photo(), id: "a", revision: "r1") != nil)
 
         let reopened = try CompactThumbnailTable(directory: folder)
-        let image = try #require(reopened.image(id: "a", revision: "r1"))
+        let image = try #require(reopened.squares(for: [(id: "a", revision: "r1")]).first ?? nil)
         #expect(image.width == CompactThumbnailTable.side && image.height == CompactThumbnailTable.side)
         let left = pixel(image, x: 2, y: 20)
         let right = pixel(image, x: 37, y: 20)
@@ -53,12 +53,19 @@ import Testing
         table.store(photo(), id: "a", revision: "r1")
         table.store(photo(), id: "b", revision: nil)
         let bytes = table.byteCount
-        #expect(table.image(id: "a", revision: "r2") == nil)
+        #expect(!table.contains(id: "a", revision: "r2"))
         table.store(photo(), id: "a", revision: "r2")
         #expect(table.contains(id: "a", revision: "r2"))
         #expect(!table.contains(id: "a", revision: "r1"))
         #expect(table.byteCount == bytes)
         #expect(table.contains(id: "b", revision: nil))
+    }
+
+    @Test func readsSeveralSquaresInTheirOrder() throws {
+        let table = try CompactThumbnailTable(directory: directory())
+        for id in ["a", "b", "c", "d"] { table.store(photo(), id: id, revision: nil) }
+        let squares = table.squares(for: [(id: "d", revision: nil), (id: "x", revision: nil), (id: "a", revision: "old"), (id: "b", revision: nil)])
+        #expect(squares.map { $0 != nil } == [true, false, false, true])
     }
 
     @Test func removedPhotosAreGoneAfterReopening() throws {
