@@ -8,7 +8,11 @@ struct PhotosApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(model: appDelegate.model)
+            if ZoomBench.isEnabled {
+                ZoomBench().ignoresSafeArea()
+            } else {
+                RootView(model: appDelegate.model)
+            }
         }
     }
 }
