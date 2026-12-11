@@ -607,17 +607,20 @@ final class PhotoGridViewController: UIViewController {
     }
 
     /// The best image in memory for each tile: the thumbnail, the compact table's square, or
-    /// the blurred placeholder (photos on this iPhone then ask PhotoKit).
+    /// the blurred placeholder. Tiles without their thumbnail ask for it (PhotoKit for photos on
+    /// this iPhone, the caches or server otherwise) unless the compact square is the thumbnail.
     private func canvasImages(_ indices: [Int], pixelSize: Int) -> [ZoomCanvas.TileImage] {
         let dense = pixelSize < 100
+        let fetches = pixelSize > CompactThumbnailTable.side
         var result = indices.map { index -> ZoomCanvas.TileImage in
             let item = items[index]
             if phoneImages != nil, item.localID != nil {
                 return ZoomCanvas.TileImage(image: placeholders.image(for: item, dense: dense)?.cgImage, request: true)
             }
-            return ZoomCanvas.TileImage(image: pipeline.cachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize), request: false)
+            let cached = pipeline.cachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize)
+            return ZoomCanvas.TileImage(image: cached, request: cached == nil && fetches)
         }
-        let missing = result.indices.filter { result[$0].image == nil && !result[$0].request }
+        let missing = result.indices.filter { result[$0].image == nil }
         if let table = compactThumbnails, !missing.isEmpty {
             let squares = table.squares(for: missing.map { (id: items[indices[$0]].id, revision: items[indices[$0]].thumbhash) })
             for (position, resultIndex) in missing.enumerated() where position < squares.count {
@@ -630,10 +633,23 @@ final class PhotoGridViewController: UIViewController {
         return result
     }
 
-    private func requestCanvasImage(_ index: Int, pixelSize: Int, deliver: @escaping @MainActor (CGImage) -> Void) {
-        guard index < items.count, let localID = items[index].localID, let phoneImages else { return }
-        phoneImages.requestImage(localID: localID, pixelSize: CGSize(width: pixelSize, height: pixelSize), fill: true, quality: .stored) { image, _ in
-            if let cgImage = image.cgImage { deliver(cgImage) }
+    private func requestCanvasImage(_ index: Int, pixelSize: Int, deliver: @escaping @MainActor (CGImage?) -> Void) {
+        guard index < items.count else { return deliver(nil) }
+        let item = items[index]
+        if let localID = item.localID, let phoneImages {
+            let request = phoneImages.requestImage(localID: localID, pixelSize: CGSize(width: pixelSize, height: pixelSize), fill: true, quality: .stored) { image, _ in
+                deliver(image.cgImage)
+            }
+            if request == nil { deliver(nil) }
+            return
+        }
+        let pipeline = pipeline
+        Task { @MainActor in
+            // Dense levels read only the caches, as their cells do; the thumbnail levels may download.
+            let image = pixelSize < Self.thumbnailPixelSize
+                ? await pipeline.diskCachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize)
+                : try? await pipeline.image(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize, revision: item.thumbhash)
+            deliver(image)
         }
     }
 

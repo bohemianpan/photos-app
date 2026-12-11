@@ -20,6 +20,10 @@ final class ZoomCanvas: UIView {
         fileprivate var tiles: [Int: CALayer] = [:]
         /// The opacity its tiles have, or are fading to.
         fileprivate var opacity: Float = 1
+        /// Added over a shown level: its tiles appear only with their own image, never a placeholder.
+        fileprivate var waitsForImages = false
+        /// Tiles whose image is still being fetched.
+        fileprivate var waiting: Set<Int> = []
 
         init(columns: Int, metrics: GridMetrics, offsetY: CGFloat, pixelSize: Int) {
             self.columns = columns
@@ -31,7 +35,7 @@ final class ZoomCanvas: UIView {
 
     struct TileImage {
         var image: CGImage?
-        /// A photo on this iPhone: `requestImage` brings its image.
+        /// Not the tile's own image yet: `requestImage` brings it.
         var request: Bool
     }
 
@@ -44,7 +48,9 @@ final class ZoomCanvas: UIView {
 
     /// The best image already in memory for each photo index.
     var images: (_ indices: [Int], _ pixelSize: Int) -> [TileImage] = { indices, _ in indices.map { _ in TileImage(request: false) } }
-    var requestImage: (_ index: Int, _ pixelSize: Int, _ deliver: @escaping @MainActor (CGImage) -> Void) -> Void = { _, _, _ in }
+    /// Fetches a tile's own image; delivers nil if there is none.
+    var requestImage: (_ index: Int, _ pixelSize: Int, _ deliver: @escaping @MainActor (CGImage?) -> Void) -> Void = { _, _, _ in }
+    var fadeDuration: CFTimeInterval = 0.2
     /// Size and centre of a level's view: those of the grid.
     var levelSize: CGSize = .zero
     var levelCenter: CGPoint = .zero
@@ -86,6 +92,7 @@ final class ZoomCanvas: UIView {
             if let current {
                 for other in levels.filter({ position($0) > position(current) }) { remove(other) }
                 level.opacity = 0
+                level.waitsForImages = true
             }
             addSubview(level.view)
             levels.append(level)
@@ -138,15 +145,27 @@ final class ZoomCanvas: UIView {
                 tile = photo
                 tile.frame = frame
             }
-            tile.opacity = level.opacity
+            let waits = position < found.count && found[position].request
+            tile.opacity = waits && level.waitsForImages ? 0 : level.opacity
             if position < found.count {
                 photo.contents = found[position].image
-                if found[position].request {
-                    requestImage(index, level.pixelSize) { [weak photo] image in
+                if waits {
+                    level.waiting.insert(index)
+                    requestImage(index, level.pixelSize) { [weak self, weak level, weak tile, weak photo] image in
+                        guard let level, let tile, let photo else { return }
+                        level.waiting.remove(index)
                         CATransaction.begin()
                         CATransaction.setDisableActions(true)
-                        photo?.contents = image
+                        if let image { photo.contents = image }
                         CATransaction.commit()
+                        // A tile held back for its image fades in on its own once the level has taken over.
+                        if level.waitsForImages, level.opacity == 1, tile.opacity == 0 {
+                            CATransaction.begin()
+                            CATransaction.setAnimationDuration(self?.fadeDuration ?? 0.2)
+                            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+                            tile.opacity = 1
+                            CATransaction.commit()
+                        }
                     }
                 }
             }
@@ -157,16 +176,17 @@ final class ZoomCanvas: UIView {
     }
 
     /// `level` takes over, each photo fading on its own: over the old level its photos fade in
-    /// (the old one stays under it, filling the sides); under it, the old level's photos fade out.
-    func switchTo(_ level: Level, duration: CFTimeInterval = 0.2) {
+    /// as their images are ready (the old one stays under it, filling the sides and any photo
+    /// still loading); under it, the old level's photos fade out.
+    func switchTo(_ level: Level) {
         guard let old = current, level !== old, position(level) >= 0 else { return }
         current = level
         CATransaction.begin()
-        CATransaction.setAnimationDuration(duration)
+        CATransaction.setAnimationDuration(fadeDuration)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
         if position(level) > position(old) {
             level.opacity = 1
-            for tile in level.tiles.values { tile.opacity = 1 }
+            for (index, tile) in level.tiles where !level.waiting.contains(index) { tile.opacity = 1 }
         } else {
             old.opacity = 0
             CATransaction.setCompletionBlock { [weak self, weak old] in
