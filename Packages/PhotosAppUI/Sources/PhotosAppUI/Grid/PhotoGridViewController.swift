@@ -110,7 +110,6 @@ final class PhotoGridViewController: UIViewController {
         var rawScale: CGFloat = 1
         /// Tile size being shown (after dead zone and clamping).
         var effectiveSide: CGFloat
-        var atLimit = false
     }
     private var pinch: Pinch?
     /// The level shown over the grid while zooming in, and where it would settle.
@@ -144,7 +143,6 @@ final class PhotoGridViewController: UIViewController {
     private var isZooming: Bool { pinch != nil || isSettling }
     /// Items that arrived during a pinch; applied when it ends (reloading mid-zoom would jump).
     private var deferredItems: (items: [TimelineItem], version: Int)?
-    private let limitHaptics = UIImpactFeedbackGenerator(style: .light)
 
     init(pipeline: RemoteImagePipeline, columns: Int) {
         self.pipeline = pipeline
@@ -502,10 +500,7 @@ final class PhotoGridViewController: UIViewController {
         finishSettlingNow()
         guard !items.isEmpty, !isZooming, let level = GridLevels.columns.firstIndex(of: columns) else { return }
         let next = zoomIn ? level - 1 : level + 1
-        guard GridLevels.columns.indices.contains(next) else {
-            limitHaptics.impactOccurred()
-            return
-        }
+        guard GridLevels.columns.indices.contains(next) else { return }
         let center = CGPoint(x: collectionView.bounds.midX, y: collectionView.bounds.midY)
         guard let index = itemIndex ?? gridLayout.index(near: center) else { return }
         let frame = gridLayout.frame(forItemAt: index)
@@ -566,16 +561,13 @@ final class PhotoGridViewController: UIViewController {
         pinchOrigin?.snapshot?.removeFromSuperview()
         pinchOrigin = PinchOrigin(columns: columns, metrics: gridLayout.metrics, offsetY: collectionView.contentOffset.y)
         gesture.scale = 1
-        limitHaptics.prepare()
     }
 
     private func updatePinch(_ gesture: UIPinchGestureRecognizer) {
         guard var pinch else { return }
         let width = collectionView.bounds.width
         pinch.rawScale = gesture.scale
-        let (side, clamped) = ZoomMath.clampSide(pinch.startSide * ZoomMath.visualScale(pinch.rawScale), width: width)
-        if clamped && !pinch.atLimit { limitHaptics.impactOccurred() }
-        pinch.atLimit = clamped
+        let side = ZoomMath.clampSide(pinch.startSide * ZoomMath.visualScale(pinch.rawScale), width: width).side
         pinch.effectiveSide = side
         self.pinch = pinch
 
