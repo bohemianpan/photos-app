@@ -305,6 +305,19 @@ final class PhotoRowCell: UICollectionViewCell {
         }
     }
 
+    /// Photos on this iPhone still showing their stand-in take the image the zoom canvas showed
+    /// for them (by photo index; the row starts at `firstIndex`), so the canvas hands over without a flash.
+    func adopt(_ shown: [Int: CGImage], firstIndex: Int) {
+        let changed = items.indices.filter { isOnPhone(items[$0]) && imageSizes[$0] == 0 && shown[firstIndex + $0] != nil }
+        guard !changed.isEmpty else { return }
+        for index in changed {
+            images[index] = shown[firstIndex + index].map { UIImage(cgImage: $0) }
+            squares[index] = nil
+        }
+        drawTiles(changed)
+        updateContents()
+    }
+
     /// Tiles that arrive together go up in one update.
     private func scheduleContentsUpdate() {
         guard !contentsUpdateScheduled else { return }

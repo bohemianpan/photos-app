@@ -114,6 +114,18 @@ final class ZoomCanvas: UIView {
         level.seeds = images
     }
 
+    /// The images a level's tiles show, by photo index (tiles still waiting for theirs left out).
+    func shownImages(_ level: Level) -> [Int: CGImage] {
+        var shown: [Int: CGImage] = [:]
+        for (index, tile) in level.tiles where !level.waiting.contains(index) {
+            // A tile with a gap holds its photo as its one sublayer.
+            guard let contents = (tile.sublayers?.first ?? tile).contents,
+                  CFGetTypeID(contents as CFTypeRef) == CGImage.typeID else { continue }
+            shown[index] = (contents as! CGImage)
+        }
+        return shown
+    }
+
     /// Sets a level's pose and fills in the tiles it shows on screen.
     func pose(_ level: Level, _ transform: CGAffineTransform) {
         level.view.transform = transform

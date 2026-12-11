@@ -721,6 +721,13 @@ final class PhotoGridViewController: UIViewController {
                 collectionView.contentOffset = CGPoint(x: 0, y: level.offsetY)
                 collectionView.layoutIfNeeded()
             }
+            if gridLayout.drawsRows {
+                let shown = canvas.shownImages(level)
+                for case let row as PhotoRowCell in collectionView.visibleCells {
+                    guard let indexPath = collectionView.indexPath(for: row) else { continue }
+                    row.adopt(shown, firstIndex: indexPath.item * columns)
+                }
+            }
         }
         // The grid's tiles may be sharper than the canvas's: a short fade covers the change.
         fadingCanvas = canvas
