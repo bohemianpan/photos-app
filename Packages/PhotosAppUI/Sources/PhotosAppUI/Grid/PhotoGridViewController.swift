@@ -102,6 +102,9 @@ final class PhotoGridViewController: UIViewController {
         /// The item under the fingers, and where inside it (0...1, vertically) the fingers are.
         let anchorIndex: Int
         let anchorRelativeY: CGFloat
+        /// Where the fingers came down. The anchor stays at this height for the whole pinch: the
+        /// fingers' midpoint wanders as they spread (and jumps when one lifts first), and
+        /// following it made the grid scroll up and down while zooming.
         var fingerY: CGFloat
         /// Raw gesture scale since the pinch began.
         var rawScale: CGFloat = 1
@@ -115,7 +118,19 @@ final class PhotoGridViewController: UIViewController {
         let columns: Int
         let metrics: GridMetrics
         var offsetY: CGFloat
+        /// `previewGrid`, or the snapshot of the level the pinch started on.
+        let view: UIView
     }
+    /// The level a pinch started on. Zooming out from it, it is the level faded out over the
+    /// denser one: a snapshot of the grid as it was, sharp, instead of a preview redrawn from
+    /// the small thumbnails.
+    private struct PinchOrigin {
+        let columns: Int
+        let metrics: GridMetrics
+        let offsetY: CGFloat
+        var snapshot: UIView?
+    }
+    private var pinchOrigin: PinchOrigin?
     private var preview: Preview?
     private var previewGrid: UICollectionView!
     private var previewLayout: PhotoGridLayout { previewGrid.collectionViewLayout as! PhotoGridLayout }
@@ -549,6 +564,8 @@ final class PhotoGridViewController: UIViewController {
             startSide: gridLayout.itemSide, anchorIndex: index, anchorRelativeY: relativeY,
             fingerY: finger.y, effectiveSide: gridLayout.itemSide
         )
+        pinchOrigin?.snapshot?.removeFromSuperview()
+        pinchOrigin = PinchOrigin(columns: columns, metrics: gridLayout.metrics, offsetY: collectionView.contentOffset.y)
         gesture.scale = 1
         levelHaptics.prepare()
         limitHaptics.prepare()
@@ -558,7 +575,6 @@ final class PhotoGridViewController: UIViewController {
         guard var pinch else { return }
         let width = collectionView.bounds.width
         pinch.rawScale = gesture.scale
-        pinch.fingerY = gesture.location(in: view).y
         let (side, clamped) = ZoomMath.clampSide(pinch.startSide * ZoomMath.visualScale(pinch.rawScale), width: width)
         if clamped && !pinch.atLimit { limitHaptics.impactOccurred() }
         pinch.atLimit = clamped
@@ -567,13 +583,28 @@ final class PhotoGridViewController: UIViewController {
 
         let level = ZoomMath.coveringLevel(effectiveSide: side, width: width, current: columns)
         if level != columns {
+            if level == denserLevel(than: columns) { snapshotPinchOriginIfLeaving() }
             // Between two adjacent levels the preview shows the sparser one over the whole
             // screen at this point, so the swap underneath doesn't show.
             let covered = level == preview?.columns || sparserLevel(than: level) == columns
-            switchLevel(to: level, pinch: pinch, fades: !covered)
+            switchLevel(to: level, pinch: pinch, fades: !covered, blurs: false)
         }
         applyPose(effectiveSide: side, pinch: pinch)
         updatePreview(effectiveSide: side, pinch: pinch)
+    }
+
+    /// Zooming out from the level the pinch started on: keep a sharp picture of it to fade out.
+    private func snapshotPinchOriginIfLeaving() {
+        guard var origin = pinchOrigin, origin.columns == columns, origin.snapshot == nil,
+              let snapshot = collectionView.snapshotView(afterScreenUpdates: false) else { return }
+        snapshot.bounds = CGRect(origin: .zero, size: collectionView.bounds.size)
+        snapshot.center = collectionView.center
+        snapshot.transform = collectionView.transform
+        snapshot.isUserInteractionEnabled = false
+        snapshot.isHidden = true
+        view.insertSubview(snapshot, aboveSubview: collectionView)
+        origin.snapshot = snapshot
+        pinchOrigin = origin
     }
 
     private func endPinch(velocity: CGFloat) {
@@ -620,27 +651,26 @@ final class PhotoGridViewController: UIViewController {
                 self.hidePreview()
                 self.finishSettling()
             })
-        } else if targetSide > gridLayout.itemSide * 1.0001 {
-            // A quick pinch past the next level: the target takes over at once, in place under
-            // the fingers, and the grid shown until now grows to its tile size as it fades out.
-            hidePreview()
-            let grown = pose(effectiveSide: targetSide, pinch: pinch)
-            switchLevel(to: target, pinch: pinch)
-            collectionView.transform = .identity
-            let outgoing = fadingSnapshot
-            settle({
-                outgoing?.transform = grown
-            }, {
-                self.finishSettling()
-            })
         } else {
-            // A quick pinch to a denser level: show it, then relax to natural size.
-            hidePreview()
-            switchLevel(to: target, pinch: pinch)
+            // A quick pinch past the next level. The target takes over at once, under the
+            // fingers, at the size shown now; what was showing (the grid and any level fading
+            // over it) carries on to the target's tile size as it fades out, so it moves with
+            // the photos instead of lingering in place.
+            let outgoingPose = pose(scale: targetSide / gridLayout.itemSide, metrics: gridLayout.metrics,
+                                    offsetY: collectionView.contentOffset.y, pinch: pinch)
+            switchLevel(to: target, pinch: pinch, fades: true, blurs: false)
+            let outgoing = fadingSnapshot
+            outgoing?.layer.removeAllAnimations()
+            outgoing?.alpha = 1
             applyPose(effectiveSide: pinch.effectiveSide, pinch: pinch)
             settle({
                 self.collectionView.transform = .identity
+                outgoing?.transform = outgoingPose
+                outgoing?.alpha = 0
+                self.posePreview(effectiveSide: targetSide, pinch: pinch)
             }, {
+                outgoing?.removeFromSuperview()
+                self.hidePreview()
                 self.finishSettling()
             })
         }
@@ -657,11 +687,16 @@ final class PhotoGridViewController: UIViewController {
         guard isSettling else { return }
         collectionView.layer.removeAllAnimations()
         previewGrid.layer.removeAllAnimations()
+        pinchOrigin?.snapshot?.layer.removeAllAnimations()
         fadingSnapshot?.layer.removeAllAnimations()
         runPendingSettle()
     }
 
     private func finishSettling() {
+        if let snapshot = pinchOrigin?.snapshot, preview?.view !== snapshot, snapshot !== fadingOverlay {
+            snapshot.removeFromSuperview()
+        }
+        pinchOrigin = nil
         isSettling = false
         onColumnsChanged?(columns)
         finishZooming()
@@ -684,13 +719,17 @@ final class PhotoGridViewController: UIViewController {
     private func pose(scale: CGFloat, metrics: GridMetrics, offsetY: CGFloat, pinch: Pinch) -> CGAffineTransform {
         let frame = metrics.frame(at: pinch.anchorIndex)
         let anchorY = frame.minY + pinch.anchorRelativeY * frame.height - offsetY
+        // The content's ends as far as the grid scrolls (the insets included), so at the top or
+        // bottom of the library the end rows stay clear of the title and the tab bar, where
+        // they will settle, instead of sliding under them and back.
+        let insets = collectionView.adjustedContentInset
         let ty = ZoomMath.verticalTranslation(
             anchorY: anchorY,
             fingerY: pinch.fingerY,
             scale: scale,
             centerY: collectionView.bounds.height / 2,
-            contentTop: -offsetY,
-            contentBottom: metrics.contentHeight - offsetY,
+            contentTop: -offsetY - insets.top,
+            contentBottom: metrics.contentHeight - offsetY + insets.bottom,
             viewportHeight: collectionView.bounds.height
         )
         return CGAffineTransform(translationX: 0, y: ty).scaledBy(x: scale, y: scale)
@@ -710,6 +749,11 @@ final class PhotoGridViewController: UIViewController {
         return GridLevels.columns[index - 1]
     }
 
+    private func denserLevel(than level: Int) -> Int? {
+        guard let index = GridLevels.columns.firstIndex(of: level), index + 1 < GridLevels.columns.count else { return nil }
+        return GridLevels.columns[index + 1]
+    }
+
     // MARK: Zoom preview
 
     /// As in Photos, zooming in shows the next sparser level in the middle of the screen,
@@ -721,80 +765,109 @@ final class PhotoGridViewController: UIViewController {
             hidePreview()
             return
         }
-        let height = collectionView.bounds.height
         if preview?.columns != next {
-            let metrics = gridLayout.metrics(forColumns: next)
-            let offsetY = settledOffset(in: metrics, pinch: pinch)
-            preview = Preview(columns: next, metrics: metrics, offsetY: offsetY)
-            if previewItemsVersion != version {
-                previewLayout.setAspectRatios(items.map(\.aspectRatio))
-                previewItemsVersion = version
-            }
-            previewGrid.layer.removeAllAnimations()
-            // Up to two screens: it covers the screen once it is drawn at half size or more; smaller
-            // than that, its top and bottom rows would hardly show through yet.
-            let tallest = height * min(metrics.side / gridLayout.itemSide, 2)
-            previewGrid.bounds.size = CGSize(width: collectionView.bounds.width, height: tallest)
-            previewGrid.center = collectionView.center
-            UIView.performWithoutAnimation {
-                previewLayout.setColumns(next)
-                previewGrid.reloadData()
-                previewGrid.contentOffset = CGPoint(x: 0, y: offsetY - (tallest - height) / 2)
-                previewGrid.layoutIfNeeded()
-            }
-            previewGrid.isHidden = false
-        } else if var current = preview {
-            let offsetY = settledOffset(in: current.metrics, pinch: pinch)
-            if offsetY != current.offsetY {
-                current.offsetY = offsetY
-                preview = current
-                previewGrid.contentOffset = CGPoint(x: 0, y: offsetY - (previewGrid.bounds.height - height) / 2)
+            if let origin = pinchOrigin, origin.columns == next, let snapshot = origin.snapshot {
+                hidePreview()
+                preview = Preview(columns: next, metrics: origin.metrics, offsetY: origin.offsetY, view: snapshot)
+                snapshot.isHidden = false
+            } else {
+                let metrics = gridLayout.metrics(forColumns: next)
+                // Built only once it starts to show, a few frames after the grid underneath
+                // changed level, so the two don't add up to one long frame.
+                guard ZoomMath.crossfadeAlpha(progress: zoomProgress(effectiveSide, toward: metrics.side)) > 0 else {
+                    hidePreview()
+                    return
+                }
+                buildPreviewGrid(columns: next, metrics: metrics, pinch: pinch)
             }
         }
         posePreview(effectiveSide: effectiveSide, pinch: pinch)
     }
 
-    /// Tiles at `effectiveSide`, faded in by how far the zoom has got from the shown level to the preview's.
+    private func buildPreviewGrid(columns next: Int, metrics: GridMetrics, pinch: Pinch) {
+        hidePreview()
+        let height = collectionView.bounds.height
+        let offsetY = settledOffset(in: metrics, pinch: pinch)
+        preview = Preview(columns: next, metrics: metrics, offsetY: offsetY, view: previewGrid)
+        if previewItemsVersion != version {
+            previewLayout.setAspectRatios(items.map(\.aspectRatio))
+            previewItemsVersion = version
+        }
+        // Up to two screens: it covers the screen once it is drawn at half size or more; smaller
+        // than that, its top and bottom rows would hardly show through yet.
+        let tallest = height * min(metrics.side / gridLayout.itemSide, 2)
+        previewGrid.bounds.size = CGSize(width: collectionView.bounds.width, height: tallest)
+        previewGrid.center = collectionView.center
+        UIView.performWithoutAnimation {
+            previewLayout.setColumns(next)
+            previewGrid.reloadData()
+            previewGrid.contentOffset = CGPoint(x: 0, y: offsetY - (tallest - height) / 2)
+            previewGrid.layoutIfNeeded()
+        }
+        previewGrid.isHidden = false
+    }
+
+    /// How far (0...1, in log terms) a zoom from the grid's level has got toward tiles `side` wide.
+    private func zoomProgress(_ effectiveSide: CGFloat, toward side: CGFloat) -> CGFloat {
+        log(effectiveSide / gridLayout.itemSide) / log(side / gridLayout.itemSide)
+    }
+
+    /// Tiles at `effectiveSide`, faded in over the middle of the zoom from the shown level to the preview's.
     private func posePreview(effectiveSide: CGFloat, pinch: Pinch) {
         guard let preview else { return }
         let side = preview.metrics.side
-        let progress = log(effectiveSide / gridLayout.itemSide) / log(side / gridLayout.itemSide)
-        previewGrid.transform = pose(scale: effectiveSide / side, metrics: preview.metrics, offsetY: preview.offsetY, pinch: pinch)
-        previewGrid.alpha = min(max(progress, 0), 1)
+        preview.view.transform = pose(scale: effectiveSide / side, metrics: preview.metrics, offsetY: preview.offsetY, pinch: pinch)
+        preview.view.alpha = ZoomMath.crossfadeAlpha(progress: zoomProgress(effectiveSide, toward: side))
     }
 
     private func hidePreview() {
-        preview = nil
         previewGrid.layer.removeAllAnimations()
         previewGrid.isHidden = true
+        if let snapshot = pinchOrigin?.snapshot {
+            snapshot.layer.removeAllAnimations()
+            snapshot.isHidden = true
+        }
+        preview = nil
     }
+
+    /// The preview fading out after its level took over.
+    private var fadingOverlay: UIView?
 
     /// After the preview's level took over: it fades out over the grid, which fills in the
     /// same tiles from the same caches meanwhile.
     private func fadeOutPreview() {
+        guard let overlay = preview?.view else { return }
         preview = nil
+        fadingOverlay = overlay
         UIView.animate(withDuration: 0.2, delay: 0, options: [.allowUserInteraction]) {
-            self.previewGrid.alpha = 0
+            overlay.alpha = 0
         } completion: { [weak self] _ in
-            guard let self, self.preview == nil else { return }
-            self.previewGrid.isHidden = true
+            guard let self else { return }
+            if self.fadingOverlay === overlay { self.fadingOverlay = nil }
+            if overlay === self.previewGrid {
+                if self.preview == nil { overlay.isHidden = true }
+            } else {
+                overlay.removeFromSuperview()
+            }
         }
     }
 
     /// Shows another level in place, scrolled so the anchor row is under the fingers. With
     /// `fades`, the old level is snapshotted at low resolution (so it looks blurred) and fades
     /// out over the new one, whose tiles start as cached thumbnails or blurred placeholders.
-    private func switchLevel(to level: Int, pinch: Pinch, fades: Bool = true) {
+    private func switchLevel(to level: Int, pinch: Pinch, fades: Bool = true, blurs: Bool = true) {
         if fades, let snapshot = collectionView.snapshotView(afterScreenUpdates: false) {
             fadingSnapshot?.removeFromSuperview()
             snapshot.bounds = CGRect(origin: .zero, size: collectionView.bounds.size)
             snapshot.center = collectionView.center
             snapshot.transform = collectionView.transform
             snapshot.isUserInteractionEnabled = false
-            snapshot.layer.shouldRasterize = true
-            snapshot.layer.rasterizationScale = 0.25
-            snapshot.layer.minificationFilter = .linear
-            snapshot.layer.magnificationFilter = .linear
+            if blurs {
+                snapshot.layer.shouldRasterize = true
+                snapshot.layer.rasterizationScale = 0.25
+                snapshot.layer.minificationFilter = .linear
+                snapshot.layer.magnificationFilter = .linear
+            }
             view.insertSubview(snapshot, aboveSubview: collectionView)
             fadingSnapshot = snapshot
             UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {

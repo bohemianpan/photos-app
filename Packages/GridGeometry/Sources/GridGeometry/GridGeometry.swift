@@ -192,6 +192,15 @@ public enum ZoomMath {
         }!
     }
 
+    /// Opacity of the next level faded in over the grid, by how far (0...1, in log terms) the zoom
+    /// has got toward it. As in Photos, the fade happens over the middle of the way only, so the
+    /// two layouts overlap briefly instead of showing through each other the whole time.
+    public static func crossfadeAlpha(progress: CGFloat, from start: CGFloat = 0.3, to end: CGFloat = 0.7) -> CGFloat {
+        guard progress.isFinite else { return 0 }
+        let x = min(max((progress - start) / (end - start), 0), 1)
+        return x * x * (3 - 2 * x)
+    }
+
     /// Where a pinch released with `velocity` (scale per second) would come to rest.
     /// Only clearly quick pinches carry on; slow releases stay where the fingers are.
     public static func projectedScale(_ scale: CGFloat, velocity: CGFloat, minimumVelocity: CGFloat = 1.5, lookahead: CGFloat = 0.12) -> CGFloat {
