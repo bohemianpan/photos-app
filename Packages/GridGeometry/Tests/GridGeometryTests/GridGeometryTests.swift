@@ -94,13 +94,25 @@ private func metrics(_ columns: Int, count: Int = 12_501) -> GridMetrics {
 @Suite struct ZoomMathTests {
     private func side(_ columns: Int) -> CGFloat { GridLevels.side(columns: columns, width: width) }
 
-    @Test func coveringLevelIsNeverBiggerThanTheEffectiveTile() {
-        #expect(ZoomMath.coveringLevel(effectiveSide: side(5), width: width) == 5)
-        #expect(ZoomMath.coveringLevel(effectiveSide: side(5) * 1.3, width: width) == 5)
-        #expect(ZoomMath.coveringLevel(effectiveSide: side(5) * 0.95, width: width) == 15)
-        #expect(ZoomMath.coveringLevel(effectiveSide: side(3) * 1.01, width: width) == 3)
-        #expect(ZoomMath.coveringLevel(effectiveSide: 1, width: width) == 33)
-        #expect(ZoomMath.coveringLevel(effectiveSide: 5000, width: width) == 1)
+    @Test func pinchLevelSwitchesPastTheMidpointWithHysteresis() {
+        let mean = sqrt(side(5) * side(15))
+        // Zooming out from 5 columns: 5 is kept past its own size, until clearly past the midpoint.
+        #expect(ZoomMath.pinchLevel(effectiveSide: side(5) * 0.9, width: width, current: 5) == 5)
+        #expect(ZoomMath.pinchLevel(effectiveSide: mean * 0.97, width: width, current: 5) == 5)
+        #expect(ZoomMath.pinchLevel(effectiveSide: mean * 0.85, width: width, current: 5) == 15)
+        // Coming back, 15 is kept just past the midpoint too.
+        #expect(ZoomMath.pinchLevel(effectiveSide: mean * 1.03, width: width, current: 15) == 15)
+        #expect(ZoomMath.pinchLevel(effectiveSide: mean * 1.15, width: width, current: 15) == 5)
+        // Far from the current level, the nearest one at once.
+        #expect(ZoomMath.pinchLevel(effectiveSide: side(1), width: width, current: 33) == 1)
+    }
+
+    @Test func endRowsStopAtTheBars() {
+        // Scrolled to the bottom: the last row sits on the tab bar and stays there when scaled up.
+        let t = ZoomMath.verticalTranslation(anchorY: 900, fingerY: 50, scale: 3, centerY: 463,
+                                             contentTop: -20_000, contentBottom: 826, viewportHeight: 926,
+                                             insetTop: 120, insetBottom: 100)
+        #expect(abs(463 + 3 * (826 - 463) + t - 826) < 0.0001)
     }
 
     @Test func nearestLevelUsesLogDistance() {
@@ -109,27 +121,6 @@ private func metrics(_ columns: Int, count: Int = 12_501) -> GridMetrics {
         #expect(ZoomMath.nearestLevel(effectiveSide: mean * 1.05, width: width) == 5)
         #expect(ZoomMath.nearestLevel(effectiveSide: mean * 0.95, width: width) == 15)
         #expect(ZoomMath.nearestLevel(effectiveSide: side(33), width: width) == 33)
-    }
-
-    @Test func hysteresisKeepsTheCurrentLevelNearItsEdge() {
-        // Below 5-column size the 5-column grid can't stay (it would be drawn under 1×).
-        #expect(ZoomMath.coveringLevel(effectiveSide: side(5) * 0.98, width: width, current: 5) == 15)
-        // Once on 15, coming back just past 5-column size stays on 15 (scaled up) until clearly past.
-        #expect(ZoomMath.coveringLevel(effectiveSide: side(5) * 1.02, width: width, current: 15) == 15)
-        #expect(ZoomMath.coveringLevel(effectiveSide: side(5) * 1.1, width: width, current: 15) == 5)
-        // Just above 3-column size while showing 5 (scaled up): stay on 5 until clearly past.
-        #expect(ZoomMath.coveringLevel(effectiveSide: side(3) * 1.02, width: width, current: 5) == 5)
-        #expect(ZoomMath.coveringLevel(effectiveSide: side(3) * 1.1, width: width, current: 5) == 3)
-    }
-
-    @Test func shownLevelIsNeverDrawnBelowNaturalSize() {
-        // Sweep tile sizes up and down with hysteresis: the shown level's tiles never exceed the effective size.
-        var current = 5
-        let sizes = stride(from: side(1), through: side(33), by: -1.0).map { $0 } + stride(from: side(33), through: side(1), by: 1.0).map { $0 }
-        for e in sizes {
-            current = ZoomMath.coveringLevel(effectiveSide: e, width: width, current: current)
-            #expect(side(current) <= e * 1.0001, "level \(current) shown at size \(e)")
-        }
     }
 
     @Test func deadZoneIgnoresTinyPinches() {

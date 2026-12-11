@@ -137,11 +137,9 @@ public enum GridLevels {
     }
 }
 
-/// Pure maths for the pinch. The grid is scaled about the
-/// screen's horizontal centre (it never slides sideways) and follows the fingers
-/// vertically. Underneath, the densest level that still covers the screen is
-/// shown, scaled up, so the grid always overfills the screen and no background
-/// shows; levels swap in place as the scale passes them.
+/// Pure maths for the pinch. The grid is scaled about the screen's horizontal centre (it never
+/// slides sideways) and follows the fingers vertically. As in Photos, the level shown is the
+/// nearest one, drawn at the pinch's tile size; past a switching point the next one takes over.
 public enum ZoomMath {
     /// Fractional change in log-scale ignored at the start of a pinch, so tiny finger movements do nothing.
     public static let deadZone: CGFloat = 0.06
@@ -166,22 +164,16 @@ public enum ZoomMath {
         return (clampedSide, abs(clampedSide - side) > 0.0001)
     }
 
-    /// The densest level whose tiles are not bigger than `effectiveSide`, so the grid
-    /// shown is scaled up (never down) and always covers the screen. With `current`,
-    /// the current level is kept until the side is `hysteresis` past the next bigger
-    /// level. The margin is only ever on that side: keeping a level whose tiles are
-    /// bigger than `effectiveSide` would mean drawing it below 1× (background showing).
-    public static func coveringLevel(effectiveSide: CGFloat, width: CGFloat, current: Int? = nil, levels: [Int] = GridLevels.columns) -> Int {
-        // Biggest tiles first.
-        let sorted = levels.sorted { GridLevels.side(columns: $0, width: width) > GridLevels.side(columns: $1, width: width) }
-        if let current, let i = sorted.firstIndex(of: current) {
-            let side = GridLevels.side(columns: current, width: width)
-            let biggerSide = i > 0 ? GridLevels.side(columns: sorted[i - 1], width: width) : .infinity
-            let lowerOK = effectiveSide >= side * 0.9999 || i == sorted.count - 1
-            let upperOK = effectiveSide < biggerSide * exp(hysteresis)
-            if lowerOK && upperOK { return current }
-        }
-        return sorted.first { GridLevels.side(columns: $0, width: width) <= effectiveSide * 1.0001 } ?? sorted.last!
+    /// The level shown during a pinch: the nearest one in log terms, as in Photos, except that
+    /// `current` is kept until the side is `hysteresis` past the switching point, so it doesn't
+    /// flicker there.
+    public static func pinchLevel(effectiveSide: CGFloat, width: CGFloat, current: Int, levels: [Int] = GridLevels.columns) -> Int {
+        let nearest = nearestLevel(effectiveSide: effectiveSide, width: width, levels: levels)
+        guard nearest != current, levels.contains(current) else { return nearest }
+        let side = log(max(effectiveSide, 0.01))
+        let fromCurrent = abs(side - log(GridLevels.side(columns: current, width: width)))
+        let fromNearest = abs(side - log(GridLevels.side(columns: nearest, width: width)))
+        return fromCurrent - fromNearest > 2 * hysteresis ? nearest : current
     }
 
     /// The level whose tile size is nearest `effectiveSide` in log terms.
@@ -190,15 +182,6 @@ public enum ZoomMath {
         return levels.min { a, b in
             abs(log(GridLevels.side(columns: a, width: width)) - target) < abs(log(GridLevels.side(columns: b, width: width)) - target)
         }!
-    }
-
-    /// Opacity of the next level faded in over the grid, by how far (0...1, in log terms) the zoom
-    /// has got toward it. As in Photos, the fade happens over the middle of the way only, so the
-    /// two layouts overlap briefly instead of showing through each other the whole time.
-    public static func crossfadeAlpha(progress: CGFloat, from start: CGFloat = 0.3, to end: CGFloat = 0.7) -> CGFloat {
-        guard progress.isFinite else { return 0 }
-        let x = min(max((progress - start) / (end - start), 0), 1)
-        return x * x * (3 - 2 * x)
     }
 
     /// Where a pinch released with `velocity` (scale per second) would come to rest.
@@ -215,6 +198,7 @@ public enum ZoomMath {
     ///
     /// - Parameters:
     ///   - contentTop, contentBottom: the content's extent in view coordinates (unscaled).
+    ///   - insetTop, insetBottom: bars over the viewport's ends; the content's ends stop at them.
     public static func verticalTranslation(
         anchorY: CGFloat,
         fingerY: CGFloat,
@@ -222,12 +206,14 @@ public enum ZoomMath {
         centerY: CGFloat,
         contentTop: CGFloat,
         contentBottom: CGFloat,
-        viewportHeight: CGFloat
+        viewportHeight: CGFloat,
+        insetTop: CGFloat = 0,
+        insetBottom: CGFloat = 0
     ) -> CGFloat {
         let wanted = fingerY - centerY - scale * (anchorY - centerY)
         // displayed(y) = centerY + scale * (y - centerY) + t
-        let maxT = -(centerY + scale * (contentTop - centerY))                  // top edge at or above 0
-        let minT = viewportHeight - (centerY + scale * (contentBottom - centerY)) // bottom edge at or below the viewport
+        let maxT = insetTop - (centerY + scale * (contentTop - centerY))                         // top edge at or above the top bar
+        let minT = viewportHeight - insetBottom - (centerY + scale * (contentBottom - centerY)) // bottom edge at or below the bottom bar
         guard minT <= maxT else { return wanted }
         return min(max(wanted, minT), maxT)
     }
