@@ -49,6 +49,9 @@ final class ZoomCanvas: UIView {
     var levelSize: CGSize = .zero
     var levelCenter: CGPoint = .zero
     var emptyColor = UIColor.systemGray5.cgColor
+    /// The colour between photos on a level with spacing. Each tile carries its share of it, so a
+    /// seamless level under a spaced one cannot show through the gaps.
+    var gapColor = UIColor.systemBackground.cgColor
 
     /// Bottom to top.
     private(set) var levels: [Level] = []
@@ -114,22 +117,35 @@ final class ZoomCanvas: UIView {
         let missing = range.filter { level.tiles[$0] == nil }
         guard !missing.isEmpty else { return }
         let found = images(missing, level.pixelSize)
+        let gap = level.metrics.spacing / 2
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (position, index) in missing.enumerated() {
-            let tile = CALayer()
-            tile.frame = level.metrics.frame(at: index).offsetBy(dx: 0, dy: -level.offsetY)
-            tile.contentsGravity = .resizeAspectFill
-            tile.masksToBounds = true
-            tile.backgroundColor = emptyColor
+            let frame = level.metrics.frame(at: index).offsetBy(dx: 0, dy: -level.offsetY)
+            let photo = CALayer()
+            photo.contentsGravity = .resizeAspectFill
+            photo.masksToBounds = true
+            photo.backgroundColor = emptyColor
+            // The tile is the photo plus half the gap around it, so it fades with its border.
+            let tile: CALayer
+            if gap > 0 {
+                tile = CALayer()
+                tile.frame = frame.insetBy(dx: -gap, dy: -gap)
+                tile.backgroundColor = gapColor
+                photo.frame = CGRect(x: gap, y: gap, width: frame.width, height: frame.height)
+                tile.addSublayer(photo)
+            } else {
+                tile = photo
+                tile.frame = frame
+            }
             tile.opacity = level.opacity
             if position < found.count {
-                tile.contents = found[position].image
+                photo.contents = found[position].image
                 if found[position].request {
-                    requestImage(index, level.pixelSize) { [weak tile] image in
+                    requestImage(index, level.pixelSize) { [weak photo] image in
                         CATransaction.begin()
                         CATransaction.setDisableActions(true)
-                        tile?.contents = image
+                        photo?.contents = image
                         CATransaction.commit()
                     }
                 }

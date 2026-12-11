@@ -542,6 +542,7 @@ final class PhotoGridViewController: UIViewController {
         canvas.levelSize = collectionView.bounds.size
         canvas.levelCenter = collectionView.center
         canvas.emptyColor = UIColor.systemGray5.resolvedColor(with: traitCollection).cgColor
+        canvas.gapColor = (collectionView.backgroundColor ?? .systemBackground).resolvedColor(with: traitCollection).cgColor
         canvas.images = { [weak self] indices, pixelSize in
             self?.canvasImages(indices, pixelSize: pixelSize) ?? indices.map { _ in ZoomCanvas.TileImage(request: false) }
         }
