@@ -79,7 +79,12 @@ final class PhotoRowCell: UICollectionViewCell {
         makeBitmap()
 
         let cloud = self.items.indices.filter { !isOnPhone(self.items[$0]) }
-        let stored = sources.table?.squares(for: cloud.map { (id: self.items[$0].id, revision: self.items[$0].thumbhash) }) ?? []
+        // At the table's size, photos on this iPhone are read from it too, once PhotoKit has filled them in.
+        let tablePhone = pixelSize <= CompactThumbnailTable.side
+            ? self.items.indices.compactMap { index in phoneKey(index).map { (index: index, key: $0) } }
+            : []
+        let keys = cloud.map { (id: self.items[$0].id, revision: self.items[$0].thumbhash) } + tablePhone.map(\.key)
+        let stored = sources.table?.squares(for: keys) ?? []
         for (position, index) in cloud.enumerated() {
             let item = self.items[index]
             let square = position < stored.count ? stored[position] : nil
@@ -91,6 +96,11 @@ final class PhotoRowCell: UICollectionViewCell {
                 imageSizes[index] = CompactThumbnailTable.side
             }
         }
+        for (position, entry) in tablePhone.enumerated() {
+            guard cloud.count + position < stored.count, let square = stored[cloud.count + position] else { continue }
+            squares[entry.index] = square
+            imageSizes[entry.index] = CompactThumbnailTable.side
+        }
         // Tiles are under 100 px and the stand-in rarely lasts beyond a frame: the small decode will do.
         for index in self.items.indices where images[index] == nil && squares[index] == nil {
             images[index] = sources.placeholders.image(for: self.items[index], dense: true)
@@ -99,7 +109,7 @@ final class PhotoRowCell: UICollectionViewCell {
         isConfiguring = false
         // Photos on this iPhone a moment later, so a level change or a new row isn't held up by
         // PhotoKit (its stored thumbnails usually arrive within the same frame).
-        let phoneTiles = self.items.indices.filter { isOnPhone(self.items[$0]) }
+        let phoneTiles = self.items.indices.filter { isOnPhone(self.items[$0]) && imageSizes[$0] == 0 }
         if !phoneTiles.isEmpty {
             let generation = generation
             DispatchQueue.main.async { [weak self] in
@@ -183,8 +193,26 @@ final class PhotoRowCell: UICollectionViewCell {
         guard let phone = sources?.phone, let localID = items[index].localID else { return }
         let id = items[index].id
         let size = CGSize(width: pixelSize, height: pixelSize)
+        let key = pixelSize <= CompactThumbnailTable.side ? phoneKey(index) : nil
+        let table = sources?.table
         let request = phone.requestImage(localID: localID, pixelSize: size, fill: true, quality: .stored) { [weak self] image, _ in
             guard let self, index < self.items.count, self.items[index].id == id else { return }
+            if let key, let table, let source = image.cgImage {
+                // Cropped and stored off the main thread; the tile then draws the 40-pixel square.
+                let generation = self.generation
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    guard let square = table.store(source, id: key.id, revision: key.revision) else { return }
+                    await MainActor.run {
+                        guard let self, self.generation == generation, index < self.items.count, self.items[index].id == id else { return }
+                        self.images[index] = UIImage(cgImage: square)
+                        self.squares[index] = nil
+                        self.imageSizes[index] = CompactThumbnailTable.side
+                        self.drawTiles([index])
+                        self.scheduleContentsUpdate()
+                    }
+                }
+                return
+            }
             self.images[index] = image
             self.squares[index] = nil
             self.imageSizes[index] = self.pixelSize
@@ -193,6 +221,14 @@ final class PhotoRowCell: UICollectionViewCell {
             self.scheduleContentsUpdate()
         }
         if let request { phoneRequests.append(request) }
+    }
+
+    /// The table entry for a photo on this iPhone: kept apart from the server's thumbnails, and
+    /// renewed when the photo changes (edited, for one).
+    private func phoneKey(_ index: Int) -> (id: String, revision: String?)? {
+        guard let localID = items[index].localID, let phone = sources?.phone else { return nil }
+        guard let modified = phone.asset(localID)?.modificationDate else { return nil }
+        return (id: "phone:" + localID, revision: String(modified.timeIntervalSinceReferenceDate))
     }
 
     @concurrent
