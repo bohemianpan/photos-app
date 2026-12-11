@@ -24,6 +24,8 @@ final class ZoomCanvas: UIView {
         fileprivate var waitsForImages = false
         /// Tiles whose image is still being fetched.
         fileprivate var waiting: Set<Int> = []
+        /// Images to use as they are, by photo index: what the grid showed when the pinch began.
+        fileprivate var seeds: [Int: CGImage] = [:]
 
         init(columns: Int, metrics: GridMetrics, offsetY: CGFloat, pixelSize: Int) {
             self.columns = columns
@@ -106,6 +108,12 @@ final class ZoomCanvas: UIView {
         levels.removeAll { $0 === level }
     }
 
+    /// Gives a level the images the grid shows for these photos, so its tiles start exactly as
+    /// the grid looked. Call before the level is first filled.
+    func seed(_ level: Level, _ images: [Int: CGImage]) {
+        level.seeds = images
+    }
+
     /// Sets a level's pose and fills in the tiles it shows on screen.
     func pose(_ level: Level, _ transform: CGAffineTransform) {
         level.view.transform = transform
@@ -145,9 +153,12 @@ final class ZoomCanvas: UIView {
                 tile = photo
                 tile.frame = frame
             }
-            let waits = position < found.count && found[position].request
+            let seed = level.seeds[index]
+            let waits = seed == nil && position < found.count && found[position].request
             tile.opacity = waits && level.waitsForImages ? 0 : level.opacity
-            if position < found.count {
+            if let seed {
+                photo.contents = seed
+            } else if position < found.count {
                 photo.contents = found[position].image
                 if waits {
                     level.waiting.insert(index)

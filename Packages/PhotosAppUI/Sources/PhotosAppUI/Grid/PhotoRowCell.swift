@@ -293,6 +293,18 @@ final class PhotoRowCell: UICollectionViewCell {
         )
     }
 
+    /// The row's tiles as drawn, cut from what it shows, in row order.
+    var shownTiles: [CGImage] {
+        guard let contents = contentView.layer.contents, CFGetTypeID(contents as CFTypeRef) == CGImage.typeID else { return [] }
+        let image = contents as! CGImage
+        let width = CGFloat(image.width)
+        return items.indices.compactMap { index in
+            let minX = (CGFloat(index) * width / CGFloat(columns)).rounded()
+            let maxX = (CGFloat(index + 1) * width / CGFloat(columns)).rounded()
+            return image.cropping(to: CGRect(x: minX, y: 0, width: maxX - minX, height: CGFloat(image.height)))
+        }
+    }
+
     /// Tiles that arrive together go up in one update.
     private func scheduleContentsUpdate() {
         guard !contentsUpdateScheduled else { return }

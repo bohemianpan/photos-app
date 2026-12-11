@@ -553,7 +553,24 @@ final class PhotoGridViewController: UIViewController {
         self.canvas = canvas
         let start = canvas.addLevel(columns: columns, metrics: gridLayout.metrics, offsetY: collectionView.contentOffset.y,
                                     pixelSize: tilePixelSize(columns: columns), placement: .top)
+        canvas.seed(start, shownImages())
         canvas.pose(start, .identity)
+    }
+
+    /// What the visible cells show, by photo index, so the canvas takes over without a change.
+    private func shownImages() -> [Int: CGImage] {
+        var shown: [Int: CGImage] = [:]
+        for cell in collectionView.visibleCells {
+            guard let indexPath = collectionView.indexPath(for: cell) else { continue }
+            if let row = cell as? PhotoRowCell {
+                for (offset, image) in row.shownTiles.enumerated() {
+                    shown[indexPath.item * columns + offset] = image
+                }
+            } else if let cell = cell as? PhotoGridCell, let image = cell.currentImage?.cgImage {
+                shown[indexPath.item] = image
+            }
+        }
+        return shown
     }
 
     private func updatePinch(_ gesture: UIPinchGestureRecognizer) {
