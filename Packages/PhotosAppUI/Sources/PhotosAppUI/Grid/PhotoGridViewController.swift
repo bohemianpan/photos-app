@@ -117,15 +117,10 @@ final class PhotoGridViewController: UIViewController {
     private var pendingSettle: (() -> Void)?
     /// Tells a cut-short settle's late animation completion from the current settle's.
     private var settleCount = 0
-    /// The level the grid just left: a snapshot under the new level (which fades in over it),
-    /// posed like the grid so the photos under the fingers stay on top of each other. Where the
-    /// new level is drawn narrower than the screen, it fills the sides until the zoom ends.
-    private struct Outgoing {
-        let view: UIView
-        let metrics: GridMetrics
-        let offsetY: CGFloat
-    }
-    private var outgoing: Outgoing?
+    /// The photos drawn as one canvas while a pinch and its settle run (see `ZoomCanvas`).
+    private var canvas: ZoomCanvas?
+    /// The canvas fading out after the grid took over again.
+    private var fadingCanvas: ZoomCanvas?
     private var isZooming: Bool { pinch != nil || isSettling }
     /// Items that arrived during a pinch; applied when it ends (reloading mid-zoom would jump).
     private var deferredItems: (items: [TimelineItem], version: Int)?
@@ -514,13 +509,17 @@ final class PhotoGridViewController: UIViewController {
     }
 
     private func beginPinch(_ gesture: UIPinchGestureRecognizer) {
+        gesture.scale = 1
+        beginPinch(at: gesture.location(in: view))
+    }
+
+    private func beginPinch(at finger: CGPoint) {
         guard !items.isEmpty else { return }
         finishSettlingNow()
         // Hold the grid still: stop any deceleration and keep the two-finger pan from scrolling it.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         collectionView.panGestureRecognizer.isEnabled = false
 
-        let finger = gesture.location(in: view)
         let contentPoint = CGPoint(x: finger.x, y: finger.y + collectionView.contentOffset.y)
         guard let index = gridLayout.index(near: contentPoint) else { return }
         let frame = gridLayout.frame(forItemAt: index)
@@ -529,71 +528,175 @@ final class PhotoGridViewController: UIViewController {
             startSide: gridLayout.itemSide, anchorIndex: index, anchorRelativeY: relativeY,
             fingerY: finger.y, effectiveSide: gridLayout.itemSide
         )
-        gesture.scale = 1
+        startCanvas()
+    }
+
+    /// Covers the grid with the canvas, starting from the level shown, as it is.
+    private func startCanvas() {
+        canvas?.removeFromSuperview()
+        fadingCanvas?.removeFromSuperview()
+        fadingCanvas = nil
+        let canvas = ZoomCanvas(frame: view.bounds)
+        canvas.backgroundColor = collectionView.backgroundColor ?? .systemBackground
+        canvas.isUserInteractionEnabled = false
+        canvas.levelSize = collectionView.bounds.size
+        canvas.levelCenter = collectionView.center
+        canvas.emptyColor = UIColor.systemGray5.resolvedColor(with: traitCollection).cgColor
+        canvas.images = { [weak self] indices, pixelSize in
+            self?.canvasImages(indices, pixelSize: pixelSize) ?? indices.map { _ in ZoomCanvas.TileImage(request: false) }
+        }
+        canvas.requestImage = { [weak self] index, pixelSize, deliver in
+            self?.requestCanvasImage(index, pixelSize: pixelSize, deliver: deliver)
+        }
+        view.insertSubview(canvas, aboveSubview: collectionView)
+        self.canvas = canvas
+        let start = canvas.addLevel(columns: columns, metrics: gridLayout.metrics, offsetY: collectionView.contentOffset.y,
+                                    pixelSize: tilePixelSize(columns: columns), placement: .top)
+        canvas.pose(start, .identity)
     }
 
     private func updatePinch(_ gesture: UIPinchGestureRecognizer) {
-        guard var pinch else { return }
+        updatePinch(rawScale: gesture.scale)
+    }
+
+    private func updatePinch(rawScale: CGFloat) {
+        guard var pinch, let canvas, let current = canvas.current else { return }
         let width = collectionView.bounds.width
-        pinch.rawScale = gesture.scale
+        pinch.rawScale = rawScale
         let side = ZoomMath.clampSide(pinch.startSide * ZoomMath.visualScale(pinch.rawScale), width: width).side
         pinch.effectiveSide = side
         self.pinch = pinch
 
-        let level = ZoomMath.pinchLevel(effectiveSide: side, width: width, current: columns)
-        if level != columns {
-            // As in Photos: past the switching point the new level takes over at once, fading in
-            // over the old one in a fifth of a second.
-            switchLevel(to: level, pinch: pinch)
+        let level = ZoomMath.pinchLevel(effectiveSide: side, width: width, current: current.columns)
+        if level != current.columns {
+            // As in Photos: past the switching point the next level takes over, each photo fading on its own.
+            canvas.switchTo(canvasLevel(level, pinch: pinch))
         }
-        applyPose(effectiveSide: side, pinch: pinch)
-        poseOutgoing(effectiveSide: side, pinch: pinch)
+        prepareNextLevel(effectiveSide: side, pinch: pinch)
+        poseCanvas(effectiveSide: side, pinch: pinch)
+    }
+
+    /// Fills in the level the pinch is heading for, before it takes over.
+    private func prepareNextLevel(effectiveSide side: CGFloat, pinch: Pinch) {
+        guard let current = canvas?.current, let index = GridLevels.columns.firstIndex(of: current.columns) else { return }
+        if side < current.metrics.side * 0.999, index + 1 < GridLevels.columns.count {
+            _ = canvasLevel(GridLevels.columns[index + 1], pinch: pinch)
+        } else if side > current.metrics.side * 1.001, index > 0 {
+            _ = canvasLevel(GridLevels.columns[index - 1], pinch: pinch)
+        }
+    }
+
+    /// The canvas's level with these columns, added if missing: over the shown level if its tiles
+    /// are bigger, under it if smaller. It is scrolled to where it would settle.
+    private func canvasLevel(_ columns: Int, pinch: Pinch) -> ZoomCanvas.Level {
+        let canvas = canvas!
+        let metrics = gridLayout.metrics(forColumns: columns)
+        let placement: ZoomCanvas.Placement = metrics.side > (canvas.current?.metrics.side ?? 0) ? .top : .belowCurrent
+        if let level = canvas.level(columns: columns, placement: placement) { return level }
+        return canvas.addLevel(columns: columns, metrics: metrics, offsetY: settledOffset(in: metrics, pinch: pinch),
+                               pixelSize: tilePixelSize(columns: columns), placement: placement)
+    }
+
+    /// Every level at tiles `side` wide, its anchor under the fingers.
+    private func poseCanvas(effectiveSide side: CGFloat, pinch: Pinch) {
+        guard let canvas else { return }
+        for level in canvas.levels {
+            canvas.pose(level, pose(scale: side / level.metrics.side, metrics: level.metrics, offsetY: level.offsetY, pinch: pinch))
+        }
+    }
+
+    /// The best image in memory for each tile: the thumbnail, the compact table's square, or
+    /// the blurred placeholder (photos on this iPhone then ask PhotoKit).
+    private func canvasImages(_ indices: [Int], pixelSize: Int) -> [ZoomCanvas.TileImage] {
+        let dense = pixelSize < 100
+        var result = indices.map { index -> ZoomCanvas.TileImage in
+            let item = items[index]
+            if phoneImages != nil, item.localID != nil {
+                return ZoomCanvas.TileImage(image: placeholders.image(for: item, dense: dense)?.cgImage, request: true)
+            }
+            return ZoomCanvas.TileImage(image: pipeline.cachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize), request: false)
+        }
+        let missing = result.indices.filter { result[$0].image == nil && !result[$0].request }
+        if let table = compactThumbnails, !missing.isEmpty {
+            let squares = table.squares(for: missing.map { (id: items[indices[$0]].id, revision: items[indices[$0]].thumbhash) })
+            for (position, resultIndex) in missing.enumerated() where position < squares.count {
+                result[resultIndex].image = squares[position].flatMap(CompactThumbnailTable.image(fromSquare:))
+            }
+        }
+        for resultIndex in missing where result[resultIndex].image == nil {
+            result[resultIndex].image = placeholders.image(for: items[indices[resultIndex]], dense: dense)?.cgImage
+        }
+        return result
+    }
+
+    private func requestCanvasImage(_ index: Int, pixelSize: Int, deliver: @escaping @MainActor (CGImage) -> Void) {
+        guard index < items.count, let localID = items[index].localID, let phoneImages else { return }
+        phoneImages.requestImage(localID: localID, pixelSize: CGSize(width: pixelSize, height: pixelSize), fill: true, quality: .stored) { image, _ in
+            if let cgImage = image.cgImage { deliver(cgImage) }
+        }
     }
 
     private func endPinch(velocity: CGFloat) {
         collectionView.panGestureRecognizer.isEnabled = true
         guard let pinch else { return }
         self.pinch = nil
+        guard let canvas, let current = canvas.current else {
+            canvas?.removeFromSuperview()
+            canvas = nil
+            return
+        }
 
         let width = collectionView.bounds.width
         let projectedRaw = ZoomMath.projectedScale(pinch.rawScale, velocity: velocity)
         let projected = ZoomMath.clampSide(pinch.startSide * ZoomMath.visualScale(projectedRaw), width: width).side
         let target = ZoomMath.nearestLevel(effectiveSide: projected, width: width)
         let targetSide = GridLevels.side(columns: target, width: width)
+        if target != current.columns {
+            canvas.switchTo(canvasLevel(target, pinch: pinch))
+        }
+        // Tiles for where the levels end up too, so none are missing as they move.
+        for level in canvas.levels {
+            canvas.fill(level, transform: pose(scale: targetSide / level.metrics.side, metrics: level.metrics, offsetY: level.offsetY, pinch: pinch))
+        }
 
-        let settle = { (animations: @escaping () -> Void, completion: @escaping () -> Void) in
-            self.isSettling = true
-            self.pendingSettle = completion
-            self.settleCount += 1
-            let settleID = self.settleCount
-            UIView.animate(springDuration: 0.5, bounce: 0, initialSpringVelocity: 0, delay: 0,
-                           options: [.allowUserInteraction, .beginFromCurrentState], animations: animations) { [weak self] _ in
-                guard let self, self.settleCount == settleID else { return }
-                self.runPendingSettle()
+        isSettling = true
+        pendingSettle = { [weak self] in self?.commitCanvas() }
+        settleCount += 1
+        let settleID = settleCount
+        UIView.animate(springDuration: 0.5, bounce: 0, initialSpringVelocity: 0, delay: 0,
+                       options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.poseCanvas(effectiveSide: targetSide, pinch: pinch)
+        } completion: { [weak self] _ in
+            guard let self, self.settleCount == settleID else { return }
+            self.runPendingSettle()
+        }
+    }
+
+    /// The zoom has settled: the grid takes over from the canvas at the level it ended on.
+    private func commitCanvas() {
+        guard let canvas else { return finishSettling() }
+        self.canvas = nil
+        if let level = canvas.current {
+            let changed = level.columns != columns
+            let reloads = changed && (PhotoGridLayout.drawsRows(columns: columns) || PhotoGridLayout.drawsRows(columns: level.columns))
+            columns = level.columns
+            UIView.performWithoutAnimation {
+                gridLayout.setColumns(level.columns)
+                if reloads { collectionView.reloadData() }
+                collectionView.transform = .identity
+                collectionView.contentOffset = CGPoint(x: 0, y: level.offsetY)
+                collectionView.layoutIfNeeded()
             }
         }
-
-        if target == columns {
-            // Back to natural size on the level shown, the old level underneath going along.
-            settle({
-                self.collectionView.transform = .identity
-                self.poseOutgoing(effectiveSide: targetSide, pinch: pinch)
-            }, {
-                self.finishSettling()
-            })
-        } else {
-            // Released heading for another level: it takes over now, as during the pinch, and
-            // settles to its natural size with the old one underneath.
-            switchLevel(to: target, pinch: pinch)
-            applyPose(effectiveSide: pinch.effectiveSide, pinch: pinch)
-            poseOutgoing(effectiveSide: pinch.effectiveSide, pinch: pinch)
-            settle({
-                self.collectionView.transform = .identity
-                self.poseOutgoing(effectiveSide: targetSide, pinch: pinch)
-            }, {
-                self.finishSettling()
-            })
+        // The grid's tiles may be sharper than the canvas's: a short fade covers the change.
+        fadingCanvas = canvas
+        UIView.animate(withDuration: 0.15, delay: 0, options: [.allowUserInteraction]) {
+            canvas.alpha = 0
+        } completion: { [weak self] _ in
+            canvas.removeFromSuperview()
+            if self?.fadingCanvas === canvas { self?.fadingCanvas = nil }
         }
+        finishSettling()
     }
 
     private func runPendingSettle() {
@@ -605,29 +708,14 @@ final class PhotoGridViewController: UIViewController {
     /// Jumps a running settle to its end, so a gesture that starts meanwhile is answered at once.
     private func finishSettlingNow() {
         guard isSettling else { return }
-        collectionView.layer.removeAllAnimations()
-        outgoing?.view.layer.removeAllAnimations()
+        for level in canvas?.levels ?? [] { level.view.layer.removeAllAnimations() }
         runPendingSettle()
     }
 
     private func finishSettling() {
-        outgoing?.view.removeFromSuperview()
-        outgoing = nil
         isSettling = false
         onColumnsChanged?(columns)
         finishZooming()
-    }
-
-    /// Scales the grid about the screen's horizontal centre so tiles appear
-    /// `effectiveSide` wide, with the anchor row under the fingers (clamped so the
-    /// grid always covers the screen).
-    private func applyPose(effectiveSide: CGFloat, pinch: Pinch) {
-        collectionView.transform = pose(effectiveSide: effectiveSide, pinch: pinch)
-    }
-
-    private func pose(effectiveSide: CGFloat, pinch: Pinch) -> CGAffineTransform {
-        pose(scale: effectiveSide / max(gridLayout.itemSide, 0.01), metrics: gridLayout.metrics,
-             offsetY: collectionView.contentOffset.y, pinch: pinch)
     }
 
     /// A grid with these metrics, scrolled to `offsetY`, scaled about the screen's centre and
@@ -652,13 +740,6 @@ final class PhotoGridViewController: UIViewController {
         return CGAffineTransform(translationX: 0, y: ty).scaledBy(x: scale, y: scale)
     }
 
-    /// The old level, at the same tile size and anchor as the grid.
-    private func poseOutgoing(effectiveSide: CGFloat, pinch: Pinch) {
-        guard let outgoing else { return }
-        outgoing.view.transform = pose(scale: effectiveSide / outgoing.metrics.side, metrics: outgoing.metrics,
-                                       offsetY: outgoing.offsetY, pinch: pinch)
-    }
-
     /// Where a level is scrolled to put the pinch's anchor under the fingers (as far as it scrolls).
     private func settledOffset(in metrics: GridMetrics, pinch: Pinch) -> CGFloat {
         let frame = metrics.frame(at: pinch.anchorIndex)
@@ -668,28 +749,19 @@ final class PhotoGridViewController: UIViewController {
         return min(max(anchorY - pinch.fingerY, bounds.lowerBound), bounds.upperBound)
     }
 
-    /// Shows another level in place, scrolled so the anchor row is under the fingers. With
-    /// `fades`, the new level fades in over a snapshot of the old one in a fifth of a second.
-    private func switchLevel(to level: Int, pinch: Pinch, fades: Bool = true) {
-        if fades, let snapshot = collectionView.snapshotView(afterScreenUpdates: false) {
-            outgoing?.view.removeFromSuperview()
-            snapshot.bounds = CGRect(origin: .zero, size: collectionView.bounds.size)
-            snapshot.center = collectionView.center
-            snapshot.transform = collectionView.transform
+    /// View Options › Zoom In / Zoom Out: shows another level in place, scrolled so the anchor
+    /// row stays put, the old level fading out over it.
+    private func switchLevel(to level: Int, pinch: Pinch) {
+        if let snapshot = collectionView.snapshotView(afterScreenUpdates: false) {
+            snapshot.frame = collectionView.frame
             snapshot.isUserInteractionEnabled = false
-            view.insertSubview(snapshot, belowSubview: collectionView)
-            outgoing = Outgoing(view: snapshot, metrics: gridLayout.metrics, offsetY: collectionView.contentOffset.y)
-            collectionView.alpha = 0
+            view.insertSubview(snapshot, aboveSubview: collectionView)
             UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-                self.collectionView.alpha = 1
-            } completion: { [weak self] _ in
-                // During a zoom the snapshot stays (it fills the sides); the settle removes it.
-                guard let self, self.outgoing?.view === snapshot, !self.isZooming else { return }
+                snapshot.alpha = 0
+            } completion: { _ in
                 snapshot.removeFromSuperview()
-                self.outgoing = nil
             }
         }
-
         let offsetY = settledOffset(in: gridLayout.metrics(forColumns: level), pinch: pinch)
         let reloads = PhotoGridLayout.drawsRows(columns: columns) || PhotoGridLayout.drawsRows(columns: level)
         columns = level

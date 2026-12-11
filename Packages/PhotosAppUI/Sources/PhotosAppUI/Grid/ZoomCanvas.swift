@@ -1,0 +1,167 @@
+import GridGeometry
+import UIKit
+
+/// The library as one canvas during a pinch. Each zoom level is a view of tiles, one layer per
+/// photo, laid out by the level's metrics and posed by the pinch. Nothing clips them, so a level
+/// drawn smaller than the screen still shows its rows above and below. The level the pinch is
+/// heading for is filled in ahead: under the shown one when zooming out (its photos fill the
+/// screen around the shrinking grid), over it and transparent when zooming in. At a switch each
+/// photo fades in or out on its own.
+@MainActor
+final class ZoomCanvas: UIView {
+    @MainActor
+    final class Level {
+        let columns: Int
+        let metrics: GridMetrics
+        /// The content offset the level is laid out from: a tile's y on the level is its frame's minY minus this.
+        let offsetY: CGFloat
+        let pixelSize: Int
+        let view = UIView()
+        fileprivate var tiles: [Int: CALayer] = [:]
+        /// The opacity its tiles have, or are fading to.
+        fileprivate var opacity: Float = 1
+
+        init(columns: Int, metrics: GridMetrics, offsetY: CGFloat, pixelSize: Int) {
+            self.columns = columns
+            self.metrics = metrics
+            self.offsetY = offsetY
+            self.pixelSize = pixelSize
+        }
+    }
+
+    struct TileImage {
+        var image: CGImage?
+        /// A photo on this iPhone: `requestImage` brings its image.
+        var request: Bool
+    }
+
+    enum Placement {
+        /// Over the others, transparent until it takes over.
+        case top
+        /// Just under the shown level, filling the screen around it.
+        case belowCurrent
+    }
+
+    /// The best image already in memory for each photo index.
+    var images: (_ indices: [Int], _ pixelSize: Int) -> [TileImage] = { indices, _ in indices.map { _ in TileImage(request: false) } }
+    var requestImage: (_ index: Int, _ pixelSize: Int, _ deliver: @escaping @MainActor (CGImage) -> Void) -> Void = { _, _, _ in }
+    /// Size and centre of a level's view: those of the grid.
+    var levelSize: CGSize = .zero
+    var levelCenter: CGPoint = .zero
+    var emptyColor = UIColor.systemGray5.cgColor
+
+    /// Bottom to top.
+    private(set) var levels: [Level] = []
+    /// The level the pinch is on.
+    private(set) var current: Level?
+
+    private func position(_ level: Level) -> Int {
+        levels.firstIndex { $0 === level } ?? -1
+    }
+
+    /// The level with `columns` if it is placed as asked (or is the current one); one placed
+    /// otherwise is removed.
+    func level(columns: Int, placement: Placement) -> Level? {
+        guard let level = levels.first(where: { $0.columns == columns }) else { return nil }
+        guard let current, level !== current else { return level }
+        if (position(level) > position(current)) == (placement == .top) { return level }
+        remove(level)
+        return nil
+    }
+
+    @discardableResult
+    func addLevel(columns: Int, metrics: GridMetrics, offsetY: CGFloat, pixelSize: Int, placement: Placement) -> Level {
+        let level = Level(columns: columns, metrics: metrics, offsetY: offsetY, pixelSize: pixelSize)
+        level.view.bounds = CGRect(origin: .zero, size: levelSize)
+        level.view.center = levelCenter
+        level.view.isUserInteractionEnabled = false
+        if let current, placement == .belowCurrent {
+            insertSubview(level.view, belowSubview: current.view)
+            levels.insert(level, at: position(current))
+        } else {
+            // One level is prepared over the shown one at a time.
+            if let current {
+                for other in levels.filter({ position($0) > position(current) }) { remove(other) }
+                level.opacity = 0
+            }
+            addSubview(level.view)
+            levels.append(level)
+        }
+        if current == nil { current = level }
+        return level
+    }
+
+    func remove(_ level: Level) {
+        level.view.removeFromSuperview()
+        levels.removeAll { $0 === level }
+    }
+
+    /// Sets a level's pose and fills in the tiles it shows on screen.
+    func pose(_ level: Level, _ transform: CGAffineTransform) {
+        level.view.transform = transform
+        fill(level, transform: transform)
+    }
+
+    /// Adds the tiles the level shows on screen with `transform` (and a row either side).
+    func fill(_ level: Level, transform: CGAffineTransform) {
+        let scale = max(transform.d, 0.01)
+        // Screen y to the level's own y (its view is scaled about its centre, then moved).
+        func levelY(_ y: CGFloat) -> CGFloat {
+            (y - level.view.center.y - transform.ty) / scale + level.view.bounds.midY + level.offsetY
+        }
+        let margin = level.metrics.rowHeight
+        let range = level.metrics.indexRange(minY: levelY(bounds.minY) - margin, maxY: levelY(bounds.maxY) + margin)
+        let missing = range.filter { level.tiles[$0] == nil }
+        guard !missing.isEmpty else { return }
+        let found = images(missing, level.pixelSize)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (position, index) in missing.enumerated() {
+            let tile = CALayer()
+            tile.frame = level.metrics.frame(at: index).offsetBy(dx: 0, dy: -level.offsetY)
+            tile.contentsGravity = .resizeAspectFill
+            tile.masksToBounds = true
+            tile.backgroundColor = emptyColor
+            tile.opacity = level.opacity
+            if position < found.count {
+                tile.contents = found[position].image
+                if found[position].request {
+                    requestImage(index, level.pixelSize) { [weak tile] image in
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        tile?.contents = image
+                        CATransaction.commit()
+                    }
+                }
+            }
+            level.view.layer.addSublayer(tile)
+            level.tiles[index] = tile
+        }
+        CATransaction.commit()
+    }
+
+    /// `level` takes over, each photo fading on its own: over the old level its photos fade in
+    /// (the old one stays under it, filling the sides); under it, the old level's photos fade out.
+    func switchTo(_ level: Level, duration: CFTimeInterval = 0.2) {
+        guard let old = current, level !== old, position(level) >= 0 else { return }
+        current = level
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        if position(level) > position(old) {
+            level.opacity = 1
+            for tile in level.tiles.values { tile.opacity = 1 }
+        } else {
+            old.opacity = 0
+            CATransaction.setCompletionBlock { [weak self, weak old] in
+                guard let self, let old, old.opacity == 0, old !== self.current else { return }
+                self.remove(old)
+            }
+            for tile in old.tiles.values { tile.opacity = 0 }
+        }
+        CATransaction.commit()
+        // Keep one level under the current one; anything further down is hidden by it.
+        let keepFrom = position(level) - 1
+        for other in levels.filter({ position($0) < keepFrom }) { remove(other) }
+    }
+}
