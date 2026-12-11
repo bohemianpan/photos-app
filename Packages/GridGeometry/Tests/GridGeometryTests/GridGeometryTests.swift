@@ -123,12 +123,24 @@ private func metrics(_ columns: Int, count: Int = 12_501) -> GridMetrics {
         #expect(ZoomMath.nearestLevel(effectiveSide: side(33), width: width) == 33)
     }
 
-    @Test func deadZoneIgnoresTinyPinches() {
-        #expect(ZoomMath.visualScale(1.04) == 1)
-        #expect(ZoomMath.visualScale(0.96) == 1)
-        #expect(ZoomMath.visualScale(1.5) > 1.35 && ZoomMath.visualScale(1.5) < 1.5)
-        // Continuous at the edge of the dead zone.
-        #expect(abs(ZoomMath.visualScale(exp(ZoomMath.deadZone) + 0.0001) - 1) < 0.001)
+    @Test func smallPinchesMoveOneLevelInsteadOfSpringingBack() {
+        // A small slow pinch in or out from 5 columns goes to the next level its way.
+        #expect(ZoomMath.releaseLevel(start: 5, startSide: side(5), rawScale: 1.05, velocity: 0, width: width) == 3)
+        #expect(ZoomMath.releaseLevel(start: 5, startSide: side(5), rawScale: 0.95, velocity: 0, width: width) == 15)
+        // The way the fingers were moving at release wins over the way the pinch went overall.
+        #expect(ZoomMath.releaseLevel(start: 5, startSide: side(5), rawScale: 1.05, velocity: -0.8, width: width) == 15)
+        // A negligible pinch released still stays; the end levels have nowhere further to go.
+        #expect(ZoomMath.releaseLevel(start: 5, startSide: side(5), rawScale: 1.01, velocity: 0.1, width: width) == 5)
+        #expect(ZoomMath.releaseLevel(start: 33, startSide: side(33), rawScale: 0.9, velocity: -1, width: width) == 33)
+        #expect(ZoomMath.releaseLevel(start: 1, startSide: side(1), rawScale: 1.1, velocity: 1, width: width) == 1)
+    }
+
+    @Test func releasesPastALevelKeepTheNearestOne() {
+        // Slowly pinched just past 3 columns' size from 5: settles on 3, not on to 1.
+        let scale = side(3) * 1.05 / side(5)
+        #expect(ZoomMath.releaseLevel(start: 5, startSide: side(5), rawScale: scale, velocity: 0, width: width) == 3)
+        // A quick pinch still carries on several levels.
+        #expect(ZoomMath.releaseLevel(start: 3, startSide: side(3), rawScale: 0.6, velocity: -12, width: width) == 33)
     }
 
     @Test func clampStopsAtTheFirstAndLastLevels() {

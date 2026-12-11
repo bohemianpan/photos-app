@@ -108,7 +108,7 @@ final class PhotoGridViewController: UIViewController {
         var fingerY: CGFloat
         /// Raw gesture scale since the pinch began.
         var rawScale: CGFloat = 1
-        /// Tile size being shown (after dead zone and clamping).
+        /// Tile size being shown (after clamping).
         var effectiveSide: CGFloat
     }
     private var pinch: Pinch?
@@ -502,7 +502,7 @@ final class PhotoGridViewController: UIViewController {
         case .ended:
             endPinch(velocity: gesture.velocity)
         case .cancelled, .failed:
-            endPinch(velocity: 0)
+            endPinch(velocity: 0, cancelled: true)
         default:
             break
         }
@@ -581,7 +581,8 @@ final class PhotoGridViewController: UIViewController {
         guard var pinch, let canvas, let current = canvas.current else { return }
         let width = collectionView.bounds.width
         pinch.rawScale = rawScale
-        let side = ZoomMath.clampSide(pinch.startSide * ZoomMath.visualScale(pinch.rawScale), width: width).side
+        // As in Photos, the grid follows the fingers from their first movement.
+        let side = ZoomMath.clampSide(pinch.startSide * pinch.rawScale, width: width).side
         pinch.effectiveSide = side
         self.pinch = pinch
 
@@ -670,7 +671,9 @@ final class PhotoGridViewController: UIViewController {
         }
     }
 
-    private func endPinch(velocity: CGFloat) {
+    /// `cancelled`: the system took the gesture away (a call, say), so the grid settles on the
+    /// nearest level instead of taking the pinch as a step.
+    private func endPinch(velocity: CGFloat, cancelled: Bool = false) {
         collectionView.panGestureRecognizer.isEnabled = true
         guard let pinch else { return }
         self.pinch = nil
@@ -681,9 +684,10 @@ final class PhotoGridViewController: UIViewController {
         }
 
         let width = collectionView.bounds.width
-        let projectedRaw = ZoomMath.projectedScale(pinch.rawScale, velocity: velocity)
-        let projected = ZoomMath.clampSide(pinch.startSide * ZoomMath.visualScale(projectedRaw), width: width).side
-        let target = ZoomMath.nearestLevel(effectiveSide: projected, width: width)
+        // `columns` is still the level the pinch started on: the grid changes when the settle ends.
+        let target = cancelled
+            ? ZoomMath.nearestLevel(effectiveSide: pinch.effectiveSide, width: width)
+            : ZoomMath.releaseLevel(start: columns, startSide: pinch.startSide, rawScale: pinch.rawScale, velocity: velocity, width: width)
         let targetSide = GridLevels.side(columns: target, width: width)
         if target != current.columns {
             canvas.switchTo(canvasLevel(target, pinch: pinch))

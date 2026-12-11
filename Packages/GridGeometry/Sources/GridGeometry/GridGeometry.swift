@@ -141,19 +141,8 @@ public enum GridLevels {
 /// slides sideways) and follows the fingers vertically. As in Photos, the level shown is the
 /// nearest one, drawn at the pinch's tile size; past a switching point the next one takes over.
 public enum ZoomMath {
-    /// Fractional change in log-scale ignored at the start of a pinch, so tiny finger movements do nothing.
-    public static let deadZone: CGFloat = 0.06
     /// Log-scale margin before the shown level changes, so it doesn't flicker around a switching point.
     public static let hysteresis: CGFloat = 0.05
-
-    /// The pinch scale after the dead zone: 1 until the fingers have moved by `deadZone` (in log terms),
-    /// then continuous from there.
-    public static func visualScale(_ raw: CGFloat, deadZone: CGFloat = deadZone) -> CGFloat {
-        guard raw > 0 else { return 1 }
-        let l = log(raw)
-        let adjusted = l > 0 ? max(0, l - deadZone) : min(0, l + deadZone)
-        return exp(adjusted)
-    }
 
     /// Clamps a tile size to the range the levels cover (no over-zoom past 1 or 33 columns).
     /// Returns whether the clamp kicked in, for the haptic stop.
@@ -190,6 +179,28 @@ public enum ZoomMath {
         guard abs(velocity) >= minimumVelocity else { return scale }
         let excess = velocity > 0 ? velocity - minimumVelocity : velocity + minimumVelocity
         return max(0.01, scale * exp(excess / max(scale, 0.01) * lookahead))
+    }
+
+    /// The level a released pinch settles on: where its projection lands, except that, as in
+    /// Photos, a pinch never springs back to the level it started on. Any clear pinch moves at
+    /// least one level its way: the way the fingers were moving when they lifted, or, if they had
+    /// stopped, the way the whole pinch went. Only a negligible one (`minimumChange` in log terms,
+    /// released still) stays.
+    public static func releaseLevel(
+        start: Int, startSide: CGFloat, rawScale: CGFloat, velocity: CGFloat, width: CGFloat,
+        levels: [Int] = GridLevels.columns, minimumChange: CGFloat = 0.015, minimumVelocity: CGFloat = 0.3
+    ) -> Int {
+        let projected = clampSide(startSide * projectedScale(rawScale, velocity: velocity), width: width, levels: levels).side
+        let nearest = nearestLevel(effectiveSide: projected, width: width, levels: levels)
+        guard nearest == start else { return nearest }
+        let change = log(max(rawScale, 0.01))
+        let direction: CGFloat = abs(velocity) >= minimumVelocity ? velocity : abs(change) >= minimumChange ? change : 0
+        guard direction != 0 else { return start }
+        // Levels by tile size, smallest first: zooming in (bigger tiles) goes up the list.
+        let bySide = levels.sorted { GridLevels.side(columns: $0, width: width) < GridLevels.side(columns: $1, width: width) }
+        guard let position = bySide.firstIndex(of: start) else { return start }
+        let next = position + (direction > 0 ? 1 : -1)
+        return bySide.indices.contains(next) ? bySide[next] : start
     }
 
     /// Vertical translation that draws the anchor (view y, unscaled) at `fingerY` with
