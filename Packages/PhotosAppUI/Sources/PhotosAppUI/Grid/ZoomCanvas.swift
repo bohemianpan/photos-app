@@ -52,7 +52,8 @@ final class ZoomCanvas: UIView {
     var images: (_ indices: [Int], _ pixelSize: Int) -> [TileImage] = { indices, _ in indices.map { _ in TileImage(request: false) } }
     /// Fetches a tile's own image; delivers nil if there is none.
     var requestImage: (_ index: Int, _ pixelSize: Int, _ deliver: @escaping @MainActor (CGImage?) -> Void) -> Void = { _, _, _ in }
-    var fadeDuration: CFTimeInterval = 0.2
+    /// As measured on Photos: about a quarter second, evenly (half-way at about 120 ms).
+    var fadeDuration: CFTimeInterval = 0.25
     /// Size and centre of a level's view: those of the grid.
     var levelSize: CGSize = .zero
     var levelCenter: CGPoint = .zero
@@ -184,8 +185,8 @@ final class ZoomCanvas: UIView {
                         // A tile held back for its image fades in on its own once the level has taken over.
                         if level.waitsForImages, level.opacity == 1, tile.opacity == 0 {
                             CATransaction.begin()
-                            CATransaction.setAnimationDuration(self?.fadeDuration ?? 0.2)
-                            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+                            CATransaction.setAnimationDuration(self?.fadeDuration ?? 0.25)
+                            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .linear))
                             tile.opacity = 1
                             CATransaction.commit()
                         }
@@ -206,7 +207,7 @@ final class ZoomCanvas: UIView {
         current = level
         CATransaction.begin()
         CATransaction.setAnimationDuration(fadeDuration)
-        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .linear))
         if position(level) > position(old) {
             level.opacity = 1
             for (index, tile) in level.tiles where !level.waiting.contains(index) { tile.opacity = 1 }
