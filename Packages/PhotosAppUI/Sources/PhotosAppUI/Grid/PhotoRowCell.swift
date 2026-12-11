@@ -24,6 +24,9 @@ final class PhotoRowCell: UICollectionViewCell {
     private var sources: Sources?
     /// Pixel size a tile's image is loaded at (the table's 40 px at 33 columns, 128 at 15).
     private var pixelSize = 0
+    /// The zoom preview: drawn at the table's resolution (Core Animation scales it up), and
+    /// never loading sharper tiles.
+    private var isPreview = false
     private var images: [UIImage?] = []
     /// Tiles showing the table's square: its pixels, copied straight in when the tile is its size.
     private var squares: [Data?] = []
@@ -55,18 +58,22 @@ final class PhotoRowCell: UICollectionViewCell {
     override func layoutSubviews() {
         super.layoutSubviews()
         // A new width (rotation): draw the row again at its new size.
-        guard !items.isEmpty, let bitmap, bitmap.width != Int((bounds.width * scale).rounded()) else { return }
+        guard !items.isEmpty, !isPreview, let bitmap, bitmap.width != Int((bounds.width * scale).rounded()) else { return }
         makeBitmap()
         redrawAll()
     }
 
-    func configure(items: ArraySlice<TimelineItem>, columns: Int, pixelSize: Int, sources: Sources, isSelected: (String) -> Bool) {
+    func configure(
+        items: ArraySlice<TimelineItem>, columns: Int, pixelSize: Int, sources: Sources,
+        isPreview: Bool, isSelected: (String) -> Bool
+    ) {
         cancelLoading()
         isConfiguring = true
         generation += 1
         self.items = Array(items)
         self.columns = columns
         self.pixelSize = pixelSize
+        self.isPreview = isPreview
         self.sources = sources
         images = Array(repeating: nil, count: self.items.count)
         squares = Array(repeating: nil, count: self.items.count)
@@ -79,17 +86,20 @@ final class PhotoRowCell: UICollectionViewCell {
         let stored = sources.table?.squares(for: cloud.map { (id: self.items[$0].id, revision: self.items[$0].thumbhash) }) ?? []
         for (position, index) in cloud.enumerated() {
             let item = self.items[index]
-            if let cached = sources.pipeline.cachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize) {
+            let square = position < stored.count ? stored[position] : nil
+            // The preview is drawn at the square's size: a sharper cached copy would only cost a downscale.
+            if !(isPreview && square != nil),
+               let cached = sources.pipeline.cachedImage(assetID: item.id, size: .thumbnail, maxPixelSize: pixelSize) {
                 images[index] = UIImage(cgImage: cached)
                 imageSizes[index] = pixelSize
-            } else if position < stored.count, let square = stored[position] {
+            } else if let square {
                 squares[index] = square
                 imageSizes[index] = CompactThumbnailTable.side
             }
         }
-        let dense = pixelSize <= CompactThumbnailTable.side
+        // Tiles are under 100 px and the stand-in rarely lasts beyond a frame: the small decode will do.
         for index in self.items.indices where images[index] == nil && squares[index] == nil {
-            images[index] = sources.placeholders.image(for: self.items[index], dense: dense)
+            images[index] = sources.placeholders.image(for: self.items[index], dense: true)
         }
         redrawAll()
         isConfiguring = false
@@ -103,7 +113,7 @@ final class PhotoRowCell: UICollectionViewCell {
                 for index in phoneTiles { self.requestPhoneImage(at: index) }
             }
         }
-        if !dense { loadSharperTiles(diskOnly: true) }
+        if !isPreview, pixelSize > CompactThumbnailTable.side { loadSharperTiles(diskOnly: true) }
     }
 
     /// Cloud tiles still below `pixelSize`: from the disk cache only while the grid moves, from
@@ -220,8 +230,9 @@ final class PhotoRowCell: UICollectionViewCell {
 
     /// Top-left origin, like UIKit drawing, so photos keep their orientation.
     private func makeBitmap() {
-        let width = Int((bounds.width * scale).rounded())
-        let height = Int((bounds.height * scale).rounded())
+        let side = CompactThumbnailTable.side
+        let width = isPreview ? columns * side : Int((bounds.width * scale).rounded())
+        let height = isPreview ? side : Int((bounds.height * scale).rounded())
         guard width > 0, height > 0 else {
             bitmap = nil
             return

@@ -731,9 +731,9 @@ final class PhotoGridViewController: UIViewController {
                 previewItemsVersion = version
             }
             previewGrid.layer.removeAllAnimations()
-            // Tall enough to cover the screen at its smallest (where the zoom has only just left
-            // the shown level), so only as many rows as that are laid out.
-            let tallest = height * min(metrics.side / gridLayout.itemSide, 3)
+            // Up to two screens: it covers the screen once it is drawn at half size or more; smaller
+            // than that, its top and bottom rows would hardly show through yet.
+            let tallest = height * min(metrics.side / gridLayout.itemSide, 2)
             previewGrid.bounds.size = CGSize(width: collectionView.bounds.width, height: tallest)
             previewGrid.center = collectionView.center
             UIView.performWithoutAnimation {
@@ -888,6 +888,7 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
                 columns: layout.columns,
                 pixelSize: tilePixelSize(columns: layout.columns),
                 sources: PhotoRowCell.Sources(pipeline: pipeline, table: compactThumbnails, phone: phoneImages, placeholders: placeholders),
+                isPreview: collectionView !== self.collectionView,
                 isSelected: { [isSelecting, isSelected] id in isSelecting && isSelected(id) }
             )
             return row
@@ -895,7 +896,8 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: PhotoGridCell.reuseIdentifier, for: indexPath) as! PhotoGridCell
         let item = items[indexPath.item]
         cell.phone = phoneImages
-        cell.showsStatus = showsStatus
+        // The zoom preview shows only briefly: no status badges to build.
+        cell.showsStatus = showsStatus && collectionView === self.collectionView
         cell.caption = caption?(item)
         cell.setDisplay(aspectFit: aspectRatioGrid, selectable: isSelecting, selected: isSelecting && isSelected(item.id))
         // The zoom preview needs no big-tile previews.
@@ -1122,8 +1124,8 @@ final class PlaceholderCache {
         denseCache.countLimit = 6000
     }
 
-    /// `dense`: for the densest level, where a fast scroll decodes a hundred placeholders a
-    /// frame. Tiles there are under 50 px, so an 8 px decode (a sixteenth of the work) looks the same.
+    /// `dense`: for the 15- and 33-column rows, where a fast scroll decodes a hundred placeholders
+    /// a frame. Tiles there are under 100 px, so an 8 px decode (a sixteenth of the work) will do.
     func image(for item: TimelineItem, dense: Bool = false) -> UIImage? {
         guard let hash = item.thumbhash else { return nil }
         let store = dense ? denseCache : cache
