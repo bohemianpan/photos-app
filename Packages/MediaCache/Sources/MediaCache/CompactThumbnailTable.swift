@@ -27,6 +27,8 @@ public final class CompactThumbnailTable: Sendable {
     private struct State: Sendable {
         var slots: [UInt64: Slot] = [:]
         var count = 0
+        /// Changes with `removeAll`, so a store that took its slot before then doesn't register it after.
+        var generation = 0
     }
 
     private let pixelsFile: Int32
@@ -145,10 +147,10 @@ public final class CompactThumbnailTable: Sendable {
 
         let key = Self.hash(id)
         let revisionHash = Self.hash(revision ?? "")
-        let slot = state.withLock { state in
-            if let existing = state.slots[key] { return existing.index }
+        let (slot, generation) = state.withLock { state in
+            if let existing = state.slots[key] { return (existing.index, state.generation) }
             state.count += 1
-            return state.count - 1
+            return (state.count - 1, state.generation)
         }
         let record = [key.littleEndian, revisionHash.littleEndian]
         let wrotePixels = pwrite(pixelsFile, bytes, Self.slotBytes, off_t(slot * Self.slotBytes)) == Self.slotBytes
@@ -156,7 +158,12 @@ public final class CompactThumbnailTable: Sendable {
             pwrite(indexFile, buffer.baseAddress, Self.recordBytes, off_t(slot * Self.recordBytes))
         } == Self.recordBytes
         guard wroteRecord else { return nil }
-        state.withLock { $0.slots[key] = Slot(index: slot, revision: revisionHash) }
+        let registered = state.withLock { state in
+            guard state.generation == generation else { return false }
+            state.slots[key] = Slot(index: slot, revision: revisionHash)
+            return true
+        }
+        guard registered else { return nil }
         return context.makeImage()
     }
 
@@ -172,9 +179,11 @@ public final class CompactThumbnailTable: Sendable {
     }
 
     public func removeAll() {
-        state.withLock { $0 = State() }
-        _ = ftruncate(pixelsFile, 0)
-        _ = ftruncate(indexFile, 0)
+        state.withLock { state in
+            state = State(generation: state.generation + 1)
+            _ = ftruncate(pixelsFile, 0)
+            _ = ftruncate(indexFile, 0)
+        }
     }
 
     private func slot(id: String, revision: String?) -> Int? {

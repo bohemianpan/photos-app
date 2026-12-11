@@ -1005,12 +1005,11 @@ extension PhotoGridViewController: UICollectionViewDataSource, UICollectionViewD
             guard let index = wanted.flatMap({ id in self.items.lastIndex { $0.id == id } }) ?? candidates.dropLast(VideoFetchLog.forcesStreamHold ? 1 : 0).last else {
                 return VideoFetchLog.say("no Cloud-only video of 10–60 s found")
             }
-            let path = IndexPath(item: index, section: 0)
-            self.collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
+            self.collectionView.scrollRectToVisible(self.gridLayout.frame(forItemAt: index), animated: false)
             self.collectionView.layoutIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 VideoFetchLog.say("opening a \((self.items[index].durationMs ?? 0) / 1000) s video")
-                self.collectionView(self.collectionView, didSelectItemAt: path)
+                self.openPhoto(at: index)
             }
         }
     }

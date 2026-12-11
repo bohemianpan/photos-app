@@ -563,12 +563,21 @@ public final class LibrarySession {
     /// items in Recently Deleted), so nothing of them stays on disk while it's locked.
     func forgetHiddenMedia() async {
         let me = account.userID
-        let ids = (try? await database.reader.read { db in
-            try String.fetchAll(db, sql: """
+        let (ids, phoneIDs): ([String], [String]) = (try? await database.reader.read { db -> ([String], [String]) in
+            let ids = try String.fetchAll(db, sql: """
                 SELECT id FROM remoteAsset WHERE ownerId = ?1 AND visibility = 'locked'
                 UNION SELECT livePhotoVideoId FROM remoteAsset WHERE ownerId = ?1 AND visibility = 'locked' AND livePhotoVideoId IS NOT NULL
                 """, arguments: [me])
-        }) ?? []
+            // Their copies on this iPhone, and photos hidden in the phone's own library: the
+            // 33-column table may hold squares of them from before.
+            let phoneIDs = try String.fetchAll(db, sql: """
+                SELECT l.id FROM localAsset l JOIN remoteAsset a ON a.checksum = l.checksum
+                WHERE a.ownerId = ?1 AND a.visibility = 'locked'
+                UNION SELECT id FROM localAsset WHERE isHidden = 1
+                """, arguments: [me])
+            return (ids, phoneIDs)
+        }) ?? ([], [])
+        compactThumbnails?.remove(ids: phoneIDs.map { CompactThumbnailTable.phoneEntryID(localID: $0) })
         guard !ids.isEmpty else { return }
         await pipeline.forget(assetIDs: ids)
         compactThumbnails?.remove(ids: ids)

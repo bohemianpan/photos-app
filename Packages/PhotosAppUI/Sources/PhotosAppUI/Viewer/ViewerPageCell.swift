@@ -427,7 +427,10 @@ final class ViewerPageCell: UICollectionViewCell {
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> UIImage? {
         do {
-            let image = try await pipeline.image(assetID: assetID, size: .fullsize, maxPixelSize: 6048, revision: revision, progress: progress)
+            // Up to ~100 MB decoded: kept out of the memory cache, which would drop the grid's thumbnails for it.
+            let image = try await pipeline.image(
+                assetID: assetID, size: .fullsize, maxPixelSize: 6048, revision: revision, cachesDecodedImage: false, progress: progress
+            )
             guard max(image.width, image.height) > previewSide else { return nil }
             return UIImage(cgImage: image)
         } catch is CancellationError {

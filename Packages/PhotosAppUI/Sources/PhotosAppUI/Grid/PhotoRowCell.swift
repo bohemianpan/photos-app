@@ -228,7 +228,7 @@ final class PhotoRowCell: UICollectionViewCell {
     private func phoneKey(_ index: Int) -> (id: String, revision: String?)? {
         guard let localID = items[index].localID, let phone = sources?.phone else { return nil }
         guard let modified = phone.asset(localID)?.modificationDate else { return nil }
-        return (id: "phone:" + localID, revision: String(modified.timeIntervalSinceReferenceDate))
+        return (id: CompactThumbnailTable.phoneEntryID(localID: localID), revision: String(modified.timeIntervalSinceReferenceDate))
     }
 
     @concurrent
@@ -362,5 +362,12 @@ final class PhotoRowCell: UICollectionViewCell {
             guard let self, self.contentsUpdateScheduled else { return }
             self.updateContents()
         }
+    }
+}
+
+extension CompactThumbnailTable {
+    /// The table entry of a photo's copy on this iPhone, apart from the server's thumbnail of it.
+    static func phoneEntryID(localID: String) -> String {
+        "phone:" + localID
     }
 }
