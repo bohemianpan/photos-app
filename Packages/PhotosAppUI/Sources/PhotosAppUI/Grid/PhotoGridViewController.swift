@@ -144,7 +144,6 @@ final class PhotoGridViewController: UIViewController {
     private var isZooming: Bool { pinch != nil || isSettling }
     /// Items that arrived during a pinch; applied when it ends (reloading mid-zoom would jump).
     private var deferredItems: (items: [TimelineItem], version: Int)?
-    private let levelHaptics = UISelectionFeedbackGenerator()
     private let limitHaptics = UIImpactFeedbackGenerator(style: .light)
 
     init(pipeline: RemoteImagePipeline, columns: Int) {
@@ -567,7 +566,6 @@ final class PhotoGridViewController: UIViewController {
         pinchOrigin?.snapshot?.removeFromSuperview()
         pinchOrigin = PinchOrigin(columns: columns, metrics: gridLayout.metrics, offsetY: collectionView.contentOffset.y)
         gesture.scale = 1
-        levelHaptics.prepare()
         limitHaptics.prepare()
     }
 
@@ -886,7 +884,6 @@ final class PhotoGridViewController: UIViewController {
             collectionView.contentOffset = CGPoint(x: 0, y: offsetY)
             collectionView.layoutIfNeeded()
         }
-        levelHaptics.selectionChanged()
     }
 
     private func finishZooming() {
